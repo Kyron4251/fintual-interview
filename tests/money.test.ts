@@ -91,9 +91,18 @@ describe('toShareUnits (D24)', () => {
     expect(toShareUnits(2.9, 0)).toBe(2);
   });
 
-  it('throws when the result leaves the safe integer range (D15)', () => {
-    // 1e10 shares * 1e6 = 1e16 > Number.MAX_SAFE_INTEGER (~9.007e15).
-    expect(() => toShareUnits(1e10, 6)).toThrow(/safe integer range/i);
+  it('converts exactly just below the 10^15 share-unit limit (D57)', () => {
+    // 999,999,999.999999 shares x 1e6 = 999,999,999,999,999 units (15 digits).
+    expect(toShareUnits(999_999_999.999999, 6)).toBe(999_999_999_999_999);
+  });
+
+  it('throws at or above 10^15 share units instead of altering the integer part (D57)', () => {
+    // 1e9 shares x 1e6 = 1e15 units: the limit itself.
+    expect(() => toShareUnits(1_000_000_000, 6)).toThrow(/reliable precision range/i);
+    // The live-check case: the 15-digit cleanup turned ...456 into ...460 (+4 units).
+    expect(() => toShareUnits(1_234_567_890.123456, 6)).toThrow(/reliable precision range/i);
+    // Also above the safe integer range: 1e10 x 1e6 = 1e16.
+    expect(() => toShareUnits(1e10, 6)).toThrow(/reliable precision range/i);
   });
 });
 

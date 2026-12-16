@@ -12,6 +12,7 @@ import { validateAllocation, type AllocationEntry } from './allocation.ts';
 import {
   assertSafe,
   ceilDiv,
+  floorClean,
   floorDiv,
   fromShareUnits,
   toShareUnits,
@@ -71,19 +72,13 @@ export class Portfolio {
     const precision = this.#sharePrecision;
     const unitsPerCent = 10 ** precision; // S: 1 cent = S value units (D38)
     const { positions, totalValueUnits } = this.#snapshot();
+    const targets = computeTargets(positions, totalValueUnits);
 
     const sells: DraftTrade[] = [];
     const buys: DraftTrade[] = [];
     for (const position of positions) {
-      const { priceCents, heldUnits, currentValueUnits, weight } = position;
-
-      // Step 2: target in value units, rounded to the nearest value unit
-      // (D17, D55). This is the ONLY approximation of the algorithm: at most
-      // 0.5 value units (5e-7 cents at p = 6). Everything below is exact
-      // integer arithmetic. A raw float target was not enough: a subtraction
-      // amplifies its relative error (see SPEC.md, "Why exact integer division").
-      const targetValueUnits = Math.round(totalValueUnits * weight);
-      assertSafe(targetValueUnits); // D35
+      const { priceCents, heldUnits, currentValueUnits } = position;
+      const targetValueUnits = targets.get(position.symbol) ?? 0; // step 2, see computeTargets
 
       let action: TradeAction;
       let units: number;
@@ -175,6 +170,7 @@ export class Portfolio {
         priceCents,
         heldUnits,
         currentValueUnits,
+        allocated: false,
         weight: 0,
       });
     }
@@ -182,6 +178,7 @@ export class Portfolio {
     for (const { stock, weight } of this.allocation) {
       const held = bySymbol.get(stock.symbol);
       if (held !== undefined) {
+        held.allocated = true;
         held.weight = weight; // same Stock instance guaranteed by D26
       } else {
         // Allocated but not held: current value 0, so it is bought (D4).
@@ -190,6 +187,7 @@ export class Portfolio {
           priceCents: stock.currentPrice(),
           heldUnits: 0,
           currentValueUnits: 0,
+          allocated: true,
           weight,
         });
       }
@@ -199,12 +197,52 @@ export class Portfolio {
   }
 }
 
+/**
+ * Step 2: target value of each stock in integer value units (D17, D55, D58).
+ *
+ * - Every allocated stock except the absorber: `floorClean(T × weight)`.
+ *   Truncated, never rounded, so these targets can never add up to more than T.
+ * - The absorber, the allocated stock with the largest weight (ties broken by
+ *   code-point symbol), gets `T − Σ others`. The targets then sum to exactly T,
+ *   so the sells can always fund the buys, even if the weights sum to
+ *   slightly more or less than 1 within the D29 tolerance. Because the others
+ *   are truncated, the remainder is never negative.
+ * - Stocks held but not allocated have no entry: their target is 0.
+ *
+ * These are the only approximations of the algorithm. Everything after them
+ * is exact integer arithmetic (see SPEC.md, "Why exact integer division").
+ */
+function computeTargets(positions: readonly Position[], totalValueUnits: number): Map<string, number> {
+  const allocated = positions.filter((p) => p.allocated);
+  let absorber = allocated[0]!; // validateAllocation guarantees at least one entry
+  for (const p of allocated) {
+    if (p.weight > absorber.weight || (p.weight === absorber.weight && p.symbol < absorber.symbol)) {
+      absorber = p;
+    }
+  }
+
+  const targets = new Map<string, number>();
+  let assigned = 0;
+  for (const p of allocated) {
+    if (p === absorber) continue;
+    const target = floorClean(totalValueUnits * p.weight);
+    assertSafe(target); // D35
+    targets.set(p.symbol, target);
+    assigned += target;
+    assertSafe(assigned); // D35
+  }
+  targets.set(absorber.symbol, totalValueUnits - assigned);
+  return targets;
+}
+
 /** Working state for one stock during a rebalance. Internal. */
 interface Position {
   readonly symbol: string;
   readonly priceCents: Cents;
   readonly heldUnits: number;
   readonly currentValueUnits: number;
+  /** True if the stock is in the allocation (even with weight 0). */
+  allocated: boolean;
   weight: number;
 }
 

@@ -35,8 +35,9 @@ export function cleanNoise(x: number): number {
 }
 
 /**
- * Noise-safe floor. Used only to convert input shares to share units (D24):
- * rounding down never assumes shares we do not have.
+ * Noise-safe floor. Used to convert input shares to share units (D24), where
+ * rounding down never assumes shares we do not have, and to truncate targets
+ * (D58).
  */
 export function floorClean(x: number): number {
   return Math.floor(cleanNoise(x));
@@ -92,16 +93,33 @@ export function assertSafe(n: number): void {
 }
 
 /**
+ * Largest share-unit count `toShareUnits` accepts, exclusive (D57). The
+ * 15-significant-digit cleanup is only reliable while the number has fewer
+ * than 16 integer digits; beyond that it can change the integer part.
+ */
+export const MAX_SHARE_UNITS = 10 ** RELIABLE_SIGNIFICANT_DIGITS;
+
+/**
  * Converts a share quantity to share units (D24).
  *
  * Decimal places are not inspected. Noise is removed first, then the value
  * is truncated, so decimals beyond `precision` are dropped and the result
  * never exceeds the real holding.
+ *
+ * Throws at or above 10^15 share units (1,000,000,000 shares at p = 6):
+ * there the cleanup could alter the integer part, e.g. +4 units on
+ * 1,234,567,890.123456 shares (D57). A limit is preferred over an inexact result.
  */
 export function toShareUnits(shares: number, precision: number): number {
-  const units = floorClean(shares * 10 ** precision);
-  assertSafe(units);
-  return units;
+  const rawUnits = shares * 10 ** precision;
+  if (!(Math.abs(rawUnits) < MAX_SHARE_UNITS)) {
+    throw new Error(
+      `Holding of ${shares} shares is ${rawUnits} share units, outside the reliable precision ` +
+        `range (< ${MAX_SHARE_UNITS} share units at sharePrecision ${precision}).`,
+    );
+  }
+  // Below 10^15 the result is also inside the safe integer range (D15).
+  return floorClean(rawUnits);
 }
 
 /** Converts share units back to a share quantity, for output only. */
