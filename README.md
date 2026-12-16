@@ -104,7 +104,7 @@ src/
   index.ts       Public API
 tests/           One file per module (Vitest)
 examples/        demo.ts
-SPEC.md          The spec: decision log (D1–D56), architecture, types, algorithm, tests, plan
+SPEC.md          The spec: decision log (D1–D58), architecture, types, algorithm, tests, plan
 CLAUDE.md        Development rules
 ```
 
@@ -114,7 +114,14 @@ The project was built **spec-driven**. Every decision was proposed, reviewed by 
 
 The implementation followed a **tests-first** workflow: each PR has a commit with the failing tests (expected values computed by hand), followed by the implementation commit.
 
-One finding is worth reading: [D55, "Why exact integer division"](SPEC.md). A hand-computed test exposed that a raw floating-point target sold one share unit too many, and the design was corrected before merging.
+Findings worth reading in the [SPEC.md](SPEC.md) decision log:
+
+- **D55, "Why exact integer division."** A hand-computed test exposed that a raw floating-point target sold one share unit too many. The design was corrected before merging.
+- **D57 and D58, the final live check.** Before closing, a randomized check against an exact `BigInt` oracle and some targeted cases found two more gaps:
+  - huge holdings could gain a few share units;
+  - rounded targets could sum to more than the total, overspending 1 cent with whole shares, or $9 on a $10B portfolio.
+
+  Both were fixed with failing tests first, and the fixes were re-verified on 50,000 random portfolios.
 
 ## Future improvements
 
@@ -137,6 +144,7 @@ See [CLAUDE.md](CLAUDE.md) for development rules: language, git workflow and con
 
 ## LLM conversations
 
-As requested, the conversations held with LLMs during this project are listed here:
+As the exercise requests, the conversations held with an LLM (Claude Code) are in [docs/llm-conversations/](docs/llm-conversations/):
 
-- _TBD: link/export of the Claude Code session(s)._
+- A **readable version**: the owner's messages verbatim, Claude's replies, and one line per action executed.
+- The **raw session export**.
