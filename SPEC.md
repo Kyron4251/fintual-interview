@@ -27,7 +27,7 @@ Decisions already reviewed and approved by the owner.
 | D14 | The plan does not try to fit buys into the sell proceeds (no budget capping). It is not needed, because D44 already guarantees that the sells cover the buys. | Avoids over-engineering. |
 | D15 | Enforce a hard limit: if any internal value exceeds `Number.MAX_SAFE_INTEGER`, throw an error instead of computing an inexact result. Using `bigint` internally is a future improvement. | Monetary inaccuracy is unacceptable, and `bigint` would be over-engineering for now. |
 | D16 | Trade order is deterministic: sells first, then buys, each group sorted by symbol. | Easier to test. |
-| D17 | No largest remainder method. **Revised during implementation (D55):** `target = Math.round(T × weight)`, rounded to the nearest **value unit**. This is the only approximation in the algorithm; its error is at most 0.5 value units (5×10⁻⁷ cents at p = 6). | Simple to explain. Leaving the target as a raw float broke exactness after the subtraction (see D55). |
+| D17 | No largest remainder method. **Revised during implementation (D55) and again after the final live check (D58):** targets are truncated with `floorClean(T × weight)` to an integer **value unit**. One stock, the absorber, gets `T − Σ others` (D58), so the targets sum to exactly `T`. These are the only approximations in the algorithm. | Simple to explain. A raw float target broke exactness after the subtraction (D55); rounded targets could sum to more than `T` (D58). |
 | D18 | No `tsx`: Node ≥ 24 runs TypeScript natively (type stripping). The demo runs with `node examples/demo.ts`. Code must use erasable syntax only (no `enum`, no parameter properties, `.ts` extensions in imports), enforced by `erasableSyntaxOnly`. | One dependency less. |
 | D19 | No `vitest.config.ts`: Vitest defaults already discover `tests/**/*.test.ts`. | A config file that configures nothing adds noise. |
 | D20 | No build step: `tsconfig.json` uses `noEmit` and is used only for type checking. | The package is not published. |
@@ -66,6 +66,8 @@ Decisions already reviewed and approved by the owner.
 | D54 | The LLM conversation is exported to `docs/llm-conversations/` and linked from the README, after owner review. | Required by the exercise. |
 | D55 | **Finding during implementation.** With a raw float target, the noise cleanup was not enough: in business case 4 (70/30), `T × 0.7 = 489999999999.99994`. After subtracting the current value (`10000000000.00006`) and dividing by the price, the result was `200000.0000000012` units. That error survives a 15-significant-digit cleanup, and `ceil` sold `200001` units instead of `200000`. Fix: round the target to an integer value unit (D17), so the difference is an exact integer, and divide with `floorDiv` / `ceilDiv` (D36). See section 3, "Why exact integer division". | A subtraction amplifies the relative error of a float (catastrophic cancellation). The hand-computed test caught it, as intended (D45). |
 | D56 | `ceilClean` is removed: after D55 nothing uses it (sells use `ceilDiv`). | No dead code. |
+| D57 | **Finding in the final live check.** `toShareUnits` throws if `shares × 10^p >= 10^15`. Beyond that, the 15-significant-digit noise cleanup (D24) can change the integer part. For example, `1,234,567,890.123456` shares at p = 6 became `…460` units instead of `…456` (+4), which could sell more than is held. At p = 6 the limit is 1,000,000,000 shares per holding. | A limit that throws is preferred over a new rule. It is the same principle as D15: refuse rather than compute an inexact result. |
+| D58 | **Finding in the final live check.** Rounded targets could sum to more than `T`, so the plan could spend more than it raised. Two cases: (1) with whole shares, holding 1 A at $0.01 under a 50/50 A/B allocation, both targets were `round(0.5) = 1`, and the plan bought 1 cent of B with no sells (`netCashCents = -1`); (2) with weights summing to `1 + 9e-10` (within D29), a $10,000,000,000 portfolio overspent $9. Fix: every target is truncated (`floorClean`), and the **absorber**, the allocated stock with the largest weight (ties broken by code-point symbol), gets `T − Σ others`. The targets then sum to exactly `T`, at any weight sum within D29. Truncation keeps the remainder non-negative; rounding could make the absorber's target negative in tiny portfolios (e.g. `T = 3` units across five 20% weights). | Restores D2 strictly (except D49). One stock absorbs the remainder; this is not a distribution method. |
 | D22 | No linter or formatter for now; future improvement. | Not in scope; avoids extra tooling. |
 
 ---
@@ -194,7 +196,7 @@ Let `p = sharePrecision` and `S = 10^p`.
 
 - **Share units:** `shareUnits = toShareUnits(shares, p)`. This is an exact integer: floating-point noise is removed and extra decimals are truncated (D24).
 - **Value units:** `valueUnits = shareUnits × priceCents`. This is an exact integer, where 1 value unit = `1/S` cents, so **1 cent = `S` value units**.
-- Holdings are valued in these integers. Targets are rounded to the nearest value unit, which is the only approximation (D17). Every later step is exact integer arithmetic. Rounding to whole cents happens only in the output step.
+- Holdings are valued in these integers. Targets are truncated to integer value units, and an absorber stock takes the remainder so they sum to exactly `T` (D17, D58). Every later step is exact integer arithmetic. Rounding to whole cents happens only in the output step.
 
 ### `new Stock(symbol, priceCents)`
 1. `symbol` must be a non-empty string.
@@ -231,7 +233,10 @@ Throws if any of these fails:
 ### `Portfolio.rebalance(): RebalancePlan`
 
 1. **Total value** `T = Σ valueUnits_i` (exact), as in `totalValue()`.
-2. **Target values** in value units: `target_i = Math.round(T × weight_i)` (D17, D55). This is the only approximation, with an error of at most 0.5 value units.
+2. **Target values** in value units (D17, D55, D58):
+   - The **absorber** is the allocated stock with the largest weight, with ties broken by code-point symbol.
+   - Every other allocated stock gets `target_i = floorClean(T × weight_i)`; stocks that are held but not allocated get `0`.
+   - The absorber gets `T − Σ others`, so `Σ target_i = T` exactly. The remainder is never negative, because the other targets are truncated.
    - A stock held but not allocated has `target = 0`.
    - A stock allocated but not held has `current = 0`.
 3. **Current value:** `current_i = valueUnits_i` (exact).
@@ -273,12 +278,12 @@ A subtraction keeps the absolute error but shrinks the number, so the relative e
 
 The fix keeps one approximation and makes everything after it exact:
 
-1. `target = Math.round(T × weight)`: an integer, off by at most 0.5 value units (5×10⁻⁷ cents).
+1. `target = floorClean(T × weight)`: an integer, with the remainder assigned to the absorber so the targets sum to `T` (D58; the first fix used `Math.round`, see D58 for why it changed).
 2. `current − target`: the difference of two integers, which is exact.
 3. `floorDiv` / `ceilDiv` (difference, price): an exact integer division.
 
 **Why `Math.floor(a / b)` is exact for safe integers.** `a / b` is correctly rounded. For `floor` to be wrong, a true quotient just below an integer `k` (`k − 1/b`) would have to round up to `k`. That requires `1/b` to be smaller than half the spacing between doubles near `k`, i.e. `b > 2^53 / k`, so `a ≈ k·b > 2^53`. The safe-range checks (D35) forbid that. So `floorDiv` is `Math.floor(a / b)` with its preconditions asserted. `ceilDiv` is `floorDiv` plus one when the division is not exact (`q·b ≠ a`). This was also verified empirically against `BigInt` on ~9 million random safe-integer pairs.
-- `toShareUnits(shares, p)`: `floorClean(shares × 10^p)`, followed by `assertSafe`.
+- `toShareUnits(shares, p)`: throws if `shares × 10^p >= 10^15` (D57); otherwise `floorClean(shares × 10^p)`.
 - `fromShareUnits(units, p)`: `units / 10^p`, for output.
 - `valueUnitsToCents(v, p)`: converts value units to whole cents, rounding half away from zero according to the sign; `-0` is normalized to `0` (D40). This is the only rounding function.
 - `assertSafe(n)`: throws if `|n| > Number.MAX_SAFE_INTEGER` (D15, D35).
@@ -328,7 +333,8 @@ The fix keeps one approximation and makes everything after it exact:
   - throw on non-integer, unsafe or non-positive divisor operands.
 - `toShareUnits`:
   - `0.3` and `1.000001` convert exactly at `p = 6`;
-  - extra decimals are truncated, never rounded up (`1.2345678 → 1234567`).
+  - extra decimals are truncated, never rounded up (`1.2345678 → 1234567`);
+  - `999,999,999.999999` shares at `p = 6` (`10^15 − 1` units) converts exactly; `1,000,000,000` and `1,234,567,890.123456` throw (D57).
 - `fromShareUnits` converts units back to shares (`300000 → 0.3` at `p = 6`).
 - `valueUnitsToCents` (D40):
   - rounds half away from zero: `0.5 → 1`, `-0.5 → -1`;
@@ -377,6 +383,10 @@ The fix keeps one approximation and makes everything after it exact:
 - **Safe range:** an `updatePrice()` that pushes the portfolio over the safe limit makes `totalValue()` and `rebalance()` throw (D27, D35).
 - **Minimum trade:** a drift worth less than 1 cent produces no trade, and no trade has `0` shares (D10, D38).
 - **Dropped sub-cent sell (D49):** a hand-built case where a sub-cent sell is dropped yields a shortfall of less than 1 cent.
+- **Targets sum to exactly `T` (D58):**
+  - whole shares, 1 A at $0.01 under a 50/50 A/B allocation: no trades (before the fix, it bought 1 cent of B with no sells);
+  - weights summing to `1 + 9e-10` on a $10,000,000,000 portfolio: the absorber takes the excess and `netCashCents = 0` (before the fix, −$9);
+  - `T = 3` units across five 20% weights: the absorber's target is never negative.
 - **Empty portfolio:** a portfolio with no holdings produces no trades.
 - **Purity:** `rebalance()` does not mutate the portfolio (D9).
 
