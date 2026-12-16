@@ -662,6 +662,68 @@ describe('Portfolio.rebalance - rules', () => {
     });
   });
 
+  it('targets sum to exactly T with whole shares: no buy without money (D58)', () => {
+    // 1 A at $0.01 (T = 1 cent = 1 unit at p = 0), allocation 50/50 A/B.
+    // Absorber: A (tie on weight, 'A' < 'B'). B = floorClean(0.5) = 0; A = 1 - 0 = 1.
+    // Both are on target: no trades. Before D58, both targets were round(0.5) = 1
+    // and the plan bought 1 cent of B with no sells (netCashCents = -1).
+    const a = new Stock('A', 1);
+    const b = new Stock('B', 1);
+    const plan = new Portfolio(
+      [{ stock: a, shares: 1 }],
+      [
+        { stock: a, weight: 0.5 },
+        { stock: b, weight: 0.5 },
+      ],
+      { sharePrecision: 0 },
+    ).rebalance();
+    expect(plan).toEqual({ trades: [], totalValueCents: 1, netCashCents: 0 });
+  });
+
+  it('the absorber takes the excess when weights sum to 1 + 9e-10 (D29, D58)', () => {
+    // X 1e12 shares at $0.01: T = 1e12 cents ($10,000,000,000), p = 0.
+    // Weights 0.5 / 0.5 + 9e-10 (within the 1e-9 tolerance). Absorber: Y (largest weight).
+    // X target = floorClean(1e12 x 0.5) = 5e11 -> sell 5e11. Y target = 1e12 - 5e11 = 5e11 -> buy 5e11.
+    // Before D58, Y's target was 5e11 + 900 and the plan overspent 900 cents ($9).
+    const x = new Stock('X', 1);
+    const y = new Stock('Y', 1);
+    const plan = new Portfolio(
+      [{ stock: x, shares: 1_000_000_000_000 }],
+      [
+        { stock: x, weight: 0.5 },
+        { stock: y, weight: 0.5 + 9e-10 },
+      ],
+      { sharePrecision: 0 },
+    ).rebalance();
+    expect(plan).toEqual({
+      trades: [
+        sell('X', 500_000_000_000, 1, 500_000_000_000),
+        buy('Y', 500_000_000_000, 1, 500_000_000_000),
+      ],
+      totalValueCents: 1_000_000_000_000,
+      netCashCents: 0,
+    });
+  });
+
+  it("never gives the absorber a negative target in a tiny portfolio (D58)", () => {
+    // 3 A at $0.01 (T = 3 units, p = 0), five stocks at 20%. Absorber: A ('A' first on the tie).
+    // Others: floorClean(3 x 0.2) = floorClean(0.6) = 0 each; A = 3 - 0 = 3 = current: no trades.
+    // With rounding, the others would be round(0.6) = 1 each and A = 3 - 4 = -1.
+    const [a, b, c, d, e] = ['A', 'B', 'C', 'D', 'E'].map((s) => new Stock(s, 1)) as [
+      Stock,
+      Stock,
+      Stock,
+      Stock,
+      Stock,
+    ];
+    const plan = new Portfolio(
+      [{ stock: a, shares: 3 }],
+      [a, b, c, d, e].map((stock) => ({ stock, weight: 0.2 })),
+      { sharePrecision: 0 },
+    ).rebalance();
+    expect(plan).toEqual({ trades: [], totalValueCents: 3, netCashCents: 0 });
+  });
+
   it('returns an empty plan for a portfolio without holdings', () => {
     const aapl = new Stock('AAPL', 20000);
     expect(new Portfolio([], [{ stock: aapl, weight: 1 }]).rebalance()).toEqual({
