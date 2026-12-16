@@ -30,9 +30,9 @@ Rules for anyone (human or AI assistant) contributing to this repository.
 
 - **Money is always an integer number of cents** (`Cents` type). Never store or compute money as fractional units.
 - Weights in the allocation are fractions in `[0, 1]` that sum to `1`.
-- Shares may be fractional, rounded **down** to `sharePrecision` decimals (default `6`).
+- Shares may be fractional, up to `sharePrecision` decimals (default `6`). Buys are rounded **down** and sells **up** (never above what is held), with symmetric noise cleanup, so the sells always cover the buys.
 - **Never round intermediate values.** Holdings are valued with exact integers (share units and value units, see `SPEC.md`). Targets use plain `number` within a documented tolerance. Rounding to whole cents happens only when producing output.
-- Trades worth less than 1 cent are not emitted. Rounding dust below 1 cent is acceptable and documented.
+- Trades worth less than 1 cent are not emitted.
 - Prefer the simplest design that is easy to explain.
 - Never sell more shares than held.
 - If a computation would leave the exact integer range (`Number.MAX_SAFE_INTEGER`), throw. Never return an inexact monetary value.
