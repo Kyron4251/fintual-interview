@@ -31,7 +31,18 @@ Decisions already reviewed and approved by the owner.
 | D18 | No `tsx`: Node ≥ 24 runs TypeScript natively (type stripping). The demo runs with `node examples/demo.ts`. Code must use erasable syntax only (no `enum`, no parameter properties, `.ts` extensions in imports), enforced by `erasableSyntaxOnly`. | One dependency less. |
 | D19 | No `vitest.config.ts`: Vitest defaults already discover `tests/**/*.test.ts`. | A config file that configures nothing adds noise. |
 | D20 | No build step: `tsconfig.json` uses `noEmit` and is used only for type checking. | The package is not published. |
-| D21 | `TradeAction` is defined as an `as const` object plus a derived string-union type (`TradeAction.Buy` / `TradeAction.Sell`). | Readability, while keeping erasable syntax (no `enum`). |
+| D21 | `TradeAction` is a plain string-union type: `'BUY' \| 'SELL'`. An `as const` object is a possible future change if more actions appear. | The case is too simple to justify an object. |
+| D23 | Portfolio data is read-only: `Holding`, `AllocationEntry`, `Trade` and `RebalancePlan` have `readonly` fields and `readonly` arrays, and `Portfolio` stores defensive copies of the holdings and the allocation. Read-only applies to the portfolio's own data, **not to `Stock`**, which stays mutable (`updatePrice`) and is shared by reference so that the portfolio always sees the latest price. | Prevents changing the portfolio from outside without blocking price updates. |
+| D24 | Holdings are converted to share units by first removing floating-point noise (rounding `shares × 10^p` to 15 significant digits, the real precision of a `number`) and then **truncating** (floor). Decimals beyond `sharePrecision` are dropped; this is less than `10^-p` shares per holding and stays out of the plan, which is negligible. | Never sell more than held (D2); avoids the `0.3 × 10^6 = 299999.99999999994` trap without inspecting decimal places. |
+| D25 | `Cents` is a plain `number` alias (not a branded type). | Simplicity; a branded type is a future improvement. |
+| D26 | Holdings and allocation are matched by `symbol` (exact, case-sensitive). If a symbol appears on both sides it must be the **same `Stock` instance**; otherwise the `Portfolio` constructor throws. | Prevents two different prices for the same stock. |
+| D27 | The safe-range check (D15) runs when computing (`totalValue()`, `rebalance()`), not in the constructor. | Prices can change after construction via `updatePrice()`. |
+| D28 | Each `Trade` includes the `priceCents` used to compute it. | The plan is a snapshot; prices may change later. Same useful redundancy as D1. |
+| D29 | Allocation weights must sum to 1 within `1e-9`. | Far above floating-point noise (~1e-16) and far below any meaningful weight (0.0000001%). |
+| D30 | Allowed edge cases: a holding with `shares = 0`, an allocation weight of `0` (sell everything), and a portfolio with no holdings (value 0, no trades). | They are valid, harmless states. |
+| D31 | `allocation.ts` exposes the `AllocationEntry` type and a `validateAllocation(entries)` function; there is no `Allocation` class. | A class would add no behavior. |
+| D32 | Public API (`index.ts`): `Stock`, `Portfolio` and the types. `money.ts` helpers stay internal. | Small public surface. |
+| D33 | `sharePrecision` must be a non-negative integer, with no arbitrary upper bound. | The safe-range check (D15/D27) already guards against overflow. |
 | D22 | No linter or formatter for now; future improvement. | Not in scope; avoids extra tooling. |
 
 ---
@@ -75,11 +86,11 @@ fintual-interview/
 
 ## 2. Classes & types
 
-**Status:** Proposed
+**Status:** Approved
 
 ```ts
 /** Integer amount of cents. */
-type Cents = number;
+type Cents = number;   // plain alias (D25)
 
 class Stock {
   readonly symbol: string;
@@ -91,37 +102,39 @@ class Stock {
 }
 
 interface Holding {
-  stock: Stock;
-  shares: number;        // >= 0, at most `sharePrecision` decimals
+  readonly stock: Stock;       // shared reference: Stock stays mutable (D23)
+  readonly shares: number;     // >= 0; decimals beyond sharePrecision are truncated (D24)
 }
 
 interface AllocationEntry {
-  stock: Stock;
-  weight: number;        // fraction in [0, 1]
+  readonly stock: Stock;
+  readonly weight: number;     // fraction in [0, 1]
 }
 
 interface PortfolioOptions {
   sharePrecision?: number;   // default 6
 }
 
-const TradeAction = { Buy: 'BUY', Sell: 'SELL' } as const;   // D21
-type TradeAction = (typeof TradeAction)[keyof typeof TradeAction];   // 'BUY' | 'SELL'
+type TradeAction = 'BUY' | 'SELL';   // D21
 
 interface Trade {
-  symbol: string;
-  action: TradeAction;
-  shares: number;        // > 0
-  amountCents: Cents;    // > 0
+  readonly symbol: string;
+  readonly priceCents: Cents;     // price used for this trade (D28)
+  readonly action: TradeAction;
+  readonly shares: number;        // > 0
+  readonly amountCents: Cents;    // >= 1 (D10)
 }
 
 interface RebalancePlan {
-  trades: Trade[];             // sells first, then buys; each group sorted by symbol (D16)
-  totalValueCents: Cents;      // portfolio value before rebalancing (rounded for output only)
-  netCashCents: Cents;         // sell proceeds − buy cost, rounded for output; may be negative by less than 1 cent (D2)
+  readonly trades: readonly Trade[];             // sells first, then buys; each group sorted by symbol (D16)
+  readonly totalValueCents: Cents;      // portfolio value before rebalancing (rounded for output only)
+  readonly netCashCents: Cents;         // sell proceeds − buy cost, rounded for output; may be negative by less than 1 cent (D2)
 }
 
 class Portfolio {
-  constructor(holdings: Holding[], allocation: AllocationEntry[], options?: PortfolioOptions);
+  readonly holdings: readonly Holding[];          // defensive copy (D23)
+  readonly allocation: readonly AllocationEntry[]; // defensive copy (D23)
+  constructor(holdings: readonly Holding[], allocation: readonly AllocationEntry[], options?: PortfolioOptions);
   totalValue(): Cents;
   rebalance(): RebalancePlan;
 }
@@ -133,16 +146,16 @@ class Portfolio {
   - `symbol` is non-empty.
   - `priceCents` is a positive integer.
 - `Holding`:
-  - `shares >= 0`.
-  - At most `sharePrecision` decimals, so it converts exactly to share units.
+  - `shares >= 0`. Decimal places are not inspected; extra decimals are truncated (D24). `shares = 0` is allowed (D30).
   - No duplicate symbols.
-- Safe range (D15): throws if the portfolio's total value in value units exceeds `Number.MAX_SAFE_INTEGER`. With `sharePrecision = 6` that is about $90,000,000.
+- `Portfolio`: a symbol present in both holdings and allocation must be the same `Stock` instance (D26). An empty holdings list is allowed (D30).
+- Safe range (D15, D27): checked when computing, not at construction. `totalValue()` and `rebalance()` throw if the total value in value units exceeds `Number.MAX_SAFE_INTEGER`. With `sharePrecision = 6` that is about $90,000,000.
 - `Allocation`:
   - Non-empty.
-  - Each `weight` is in `[0, 1]`.
+  - Each `weight` is in `[0, 1]`; `0` is allowed (D30).
   - No duplicate symbols.
-  - Weights sum to `1` within a tolerance of `1e-9`.
-- `sharePrecision`: an integer in `[0, 9]` (`0` means whole shares only).
+  - Weights sum to `1` within a tolerance of `1e-9` (D29).
+- `sharePrecision`: a non-negative integer (`0` means whole shares only), default `6` (D33).
 
 ---
 
@@ -157,7 +170,7 @@ Returns the stored last price.
 
 Let `p = sharePrecision` and `S = 10^p`.
 
-- **Share units:** `shareUnits = shares × S`. This is an exact integer, because the input is validated to have at most `p` decimals.
+- **Share units:** `shareUnits = shares × S`. An exact integer: floating-point noise is removed and extra decimals are truncated (D24).
 - **Value units:** `valueUnits = shareUnits × priceCents`. This is an exact integer, where 1 value unit = `1/S` cents.
 - All the steps below work in these integers. Nothing is rounded until the output step.
 
@@ -185,7 +198,7 @@ Returns `Σ valueUnits_i`, computed exactly and converted to cents only for outp
    - Because each figure is rounded independently, displayed amounts may not add up to the displayed total by ±1 cent. The underlying values are exact.
 
 ### Helpers (`money.ts`)
-- `toShareUnits(shares, precision)`: converts shares to share units. Throws if `shares` has more than `precision` decimals.
+- `toShareUnits(shares, precision)`: converts shares to share units, removing floating-point noise and truncating extra decimals (D24).
 - `fromShareUnits(units, precision)`: converts share units back to shares, for output.
 - `valueUnitsToCents(units, precision)`: converts value units to whole cents. This is the only rounding function.
 - `assertSafe(n)`: throws if `n > Number.MAX_SAFE_INTEGER` (D15).
@@ -212,7 +225,7 @@ Returns `Σ valueUnits_i`, computed exactly and converted to cents only for outp
 
 **Money helpers**
 - `toShareUnits` is exact for floating-point edge cases (e.g. `0.3`, `1.000001`).
-- `toShareUnits` throws when there are more decimals than the precision.
+- `toShareUnits` truncates decimals beyond the precision (never rounds up).
 - `valueUnitsToCents` rounds half away from zero.
 - `assertSafe` throws above `Number.MAX_SAFE_INTEGER`.
 
