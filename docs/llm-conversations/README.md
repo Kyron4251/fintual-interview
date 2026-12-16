@@ -17,4 +17,4 @@ The readable version was generated while this last PR was being prepared, so it 
 
 ## Raw export
 
-The owner's own export of the session, made with Claude Code's `/export` command.
+[2026-12-16-fintual-conversation.txt](2026-12-16-fintual-conversation.txt): the owner's own export of the session, made with Claude Code's `/export` command.
