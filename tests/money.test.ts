@@ -8,15 +8,16 @@ import { describe, expect, it } from 'vitest';
 import {
   assertPositiveCents,
   assertSafe,
-  ceilClean,
+  ceilDiv,
   cleanNoise,
   floorClean,
+  floorDiv,
   fromShareUnits,
   toShareUnits,
   valueUnitsToCents,
 } from '../src/money.ts';
 
-describe('cleanNoise / floorClean / ceilClean (D24, D36, D44)', () => {
+describe('cleanNoise / floorClean (D24)', () => {
   it('cleanNoise removes floating-point noise beyond 15 significant digits', () => {
     // 0.3 * 1e6 is 299999.99999999994 in binary floating point.
     expect(cleanNoise(0.3 * 1e6)).toBe(300000);
@@ -29,14 +30,49 @@ describe('cleanNoise / floorClean / ceilClean (D24, D36, D44)', () => {
     expect(floorClean(299999.99999999994)).toBe(300000);
   });
 
-  it('ceilClean does not add a whole unit because of noise (symmetric to floorClean)', () => {
-    // A plain Math.ceil would give 4 here.
-    expect(ceilClean(3.0000000000000004)).toBe(3);
+  it('genuine fractions are still floored', () => {
+    expect(floorClean(2.5)).toBe(2);
+  });
+});
+
+describe('floorDiv / ceilDiv: exact integer division (D36, D55)', () => {
+  it('returns the quotient when the division is exact', () => {
+    expect(floorDiv(10, 5)).toBe(2);
+    expect(ceilDiv(10, 5)).toBe(2);
   });
 
-  it('genuine fractions are still floored or ceiled', () => {
-    expect(floorClean(2.5)).toBe(2);
-    expect(ceilClean(2.5)).toBe(3);
+  it('rounds down / up when the division is not exact', () => {
+    expect(floorDiv(11, 5)).toBe(2);
+    expect(ceilDiv(11, 5)).toBe(3);
+  });
+
+  it('is exact on business case 4 (the D55 finding)', () => {
+    // 10,000,000,000 value units of excess / 50,000 cents = exactly 200,000 units.
+    // The raw float pipeline produced 200000.0000000012 and ceil gave 200,001.
+    expect(ceilDiv(10_000_000_000, 50_000)).toBe(200_000);
+  });
+
+  it('is exact next to Number.MAX_SAFE_INTEGER', () => {
+    // b = 94,906,265 and k = 94,906,263; a = k x b = 9,007,198,946,437,695 (safe).
+    // Values computed with BigInt and written here as literals.
+    const b = 94_906_265;
+    expect(floorDiv(9_007_198_946_437_694, b)).toBe(94_906_262); // a - 1
+    expect(ceilDiv(9_007_198_946_437_694, b)).toBe(94_906_263);
+    expect(floorDiv(9_007_198_946_437_695, b)).toBe(94_906_263); // a
+    expect(ceilDiv(9_007_198_946_437_695, b)).toBe(94_906_263);
+    expect(floorDiv(9_007_198_946_437_696, b)).toBe(94_906_263); // a + 1
+    expect(ceilDiv(9_007_198_946_437_696, b)).toBe(94_906_264);
+  });
+
+  it.each([
+    ['a non-integer dividend', 10.5, 5],
+    ['a non-integer divisor', 10, 2.5],
+    ['a zero divisor', 10, 0],
+    ['a negative divisor', 10, -5],
+    ['an unsafe dividend', Number.MAX_SAFE_INTEGER + 1, 5],
+  ])('rejects %s', (_label, a, b) => {
+    expect(() => floorDiv(a, b)).toThrow(/safe integer/i);
+    expect(() => ceilDiv(a, b)).toThrow(/safe integer/i);
   });
 });
 

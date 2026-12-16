@@ -35,21 +35,45 @@ export function cleanNoise(x: number): number {
 }
 
 /**
- * Noise-safe floor. Used to truncate holdings (D24) and buy quantities (D36):
- * rounding down never assumes shares we do not have and never buys more
- * than the target.
+ * Noise-safe floor. Used only to convert input shares to share units (D24):
+ * rounding down never assumes shares we do not have.
  */
 export function floorClean(x: number): number {
   return Math.floor(cleanNoise(x));
 }
 
 /**
- * Noise-safe ceil, symmetric to `floorClean`: the same noise cleanup comes
- * first, so `3.0000000000000004` stays `3` instead of becoming `4` (D44).
+ * Exact integer division rounded down: `floor(a / b)` for safe integers
+ * `a` and `b > 0` (D36, D55). Used for buy quantities.
+ *
+ * Why plain `Math.floor(a / b)` is exact here: `a / b` is correctly rounded,
+ * so `floor` could only be wrong if a true quotient just below an integer
+ * `k` (i.e. `k - 1/b`) rounded up to `k`. That needs `1/b` smaller than half
+ * the spacing between doubles near `k`, i.e. `b > 2^53 / k`, so
+ * `a ≈ k·b > 2^53`. Requiring safe integers rules that out. See SPEC.md
+ * section 3, "Why exact integer division".
+ */
+export function floorDiv(a: number, b: number): number {
+  assertSafeIntegerDivision(a, b);
+  return Math.floor(a / b);
+}
+
+/**
+ * Exact integer division rounded up, symmetric to `floorDiv` (D44, D55).
  * Used for sell quantities, so that sell proceeds always cover the buys.
  */
-export function ceilClean(x: number): number {
-  return Math.ceil(cleanNoise(x));
+export function ceilDiv(a: number, b: number): number {
+  const quotient = floorDiv(a, b);
+  return quotient * b === a ? quotient : quotient + 1;
+}
+
+/** Preconditions under which `floorDiv` / `ceilDiv` are exact. */
+function assertSafeIntegerDivision(a: number, b: number): void {
+  if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b) || b <= 0) {
+    throw new Error(
+      `Exact division needs a safe integer dividend and a positive safe integer divisor, got ${a} / ${b}.`,
+    );
+  }
 }
 
 /**

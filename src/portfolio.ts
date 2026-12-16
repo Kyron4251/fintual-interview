@@ -1,13 +1,24 @@
 /**
  * Portfolio: current holdings plus a target allocation (SPEC.md sections 2 and 3).
  *
- * Responsibility: validating its inputs and valuing the holdings exactly.
- * `rebalance()`, which returns a pure, deterministic plan of BUY/SELL trades,
- * is added in feature/rebalance.
+ * Responsibility: validating its inputs, valuing the holdings exactly and
+ * producing a rebalance plan.
+ *
+ * Units (see money.ts): with p = sharePrecision and S = 10^p, quantities are
+ * handled as integer *share units* (1/S share) and values as integer *value
+ * units* (share units x price cents = 1/S cent). Only the output is rounded.
  */
 import { validateAllocation, type AllocationEntry } from './allocation.ts';
-import { assertSafe, toShareUnits, valueUnitsToCents, type Cents } from './money.ts';
-import type { Holding, PortfolioOptions } from './types.ts';
+import {
+  assertSafe,
+  ceilDiv,
+  floorDiv,
+  fromShareUnits,
+  toShareUnits,
+  valueUnitsToCents,
+  type Cents,
+} from './money.ts';
+import type { Holding, PortfolioOptions, RebalancePlan, Trade, TradeAction } from './types.ts';
 
 /** Default decimals for share quantities (D11). */
 export const DEFAULT_SHARE_PRECISION = 6;
@@ -48,24 +59,178 @@ export class Portfolio {
 
   /** Current portfolio value, computed exactly and rounded to cents for output only (D13). */
   totalValue(): Cents {
-    return valueUnitsToCents(this.#totalValueUnits(), this.#sharePrecision);
+    return valueUnitsToCents(this.#snapshot().totalValueUnits, this.#sharePrecision);
   }
 
   /**
-   * Exact total value in value units (1 value unit = 10^-sharePrecision cents).
-   * Every intermediate integer is checked against the safe range (D35).
+   * Computes the trades that move the holdings to the target allocation
+   * (SPEC.md section 3). Pure: it returns a plan and never mutates the
+   * portfolio (D9). The rebalance is self-financed: sells fund the buys (D3).
    */
-  #totalValueUnits(): number {
-    let total = 0;
-    for (const { stock, shares } of this.holdings) {
-      const shareUnits = toShareUnits(shares, this.#sharePrecision); // checked inside
-      const valueUnits = shareUnits * stock.currentPrice();
-      assertSafe(valueUnits);
-      total += valueUnits;
-      assertSafe(total);
+  rebalance(): RebalancePlan {
+    const precision = this.#sharePrecision;
+    const unitsPerCent = 10 ** precision; // S: 1 cent = S value units (D38)
+    const { positions, totalValueUnits } = this.#snapshot();
+
+    const sells: DraftTrade[] = [];
+    const buys: DraftTrade[] = [];
+    for (const position of positions) {
+      const { priceCents, heldUnits, currentValueUnits, weight } = position;
+
+      // Step 2: target in value units, rounded to the nearest value unit
+      // (D17, D55). This is the ONLY approximation of the algorithm: at most
+      // 0.5 value units (5e-7 cents at p = 6). Everything below is exact
+      // integer arithmetic. A raw float target was not enough: a subtraction
+      // amplifies its relative error (see SPEC.md, "Why exact integer division").
+      const targetValueUnits = Math.round(totalValueUnits * weight);
+      assertSafe(targetValueUnits); // D35
+
+      let action: TradeAction;
+      let units: number;
+      if (currentValueUnits > targetValueUnits) {
+        // Step 4: sell.
+        action = 'SELL';
+        if (targetValueUnits === 0) {
+          // Not allocated, or weight 0: sell every held unit exactly (D4, D30).
+          units = heldUnits;
+        } else {
+          const excess = currentValueUnits - targetValueUnits;
+          assertSafe(excess); // D35
+          // Exact division rounded UP, so sell proceeds always cover the buys
+          // (D36, D44), but never above what is held (D37).
+          units = Math.min(ceilDiv(excess, priceCents), heldUnits);
+        }
+      } else if (targetValueUnits > currentValueUnits) {
+        // Step 5: buy, exact division rounded DOWN (D36). No budget capping is
+        // needed (D14): sells round up and buys round down.
+        action = 'BUY';
+        const shortfall = targetValueUnits - currentValueUnits;
+        assertSafe(shortfall); // D35
+        units = floorDiv(shortfall, priceCents);
+      } else {
+        continue; // already on target
+      }
+      assertSafe(units); // D35
+
+      const valueUnits = units * priceCents; // exact integer
+      assertSafe(valueUnits); // D35
+
+      // Step 6: drop trades with 0 shares or worth less than 1 cent (D10, D38).
+      // Sub-cent trades cannot be executed; the deviation left is negligible.
+      if (units === 0 || valueUnits < unitsPerCent) {
+        continue;
+      }
+
+      const draft: DraftTrade = { symbol: position.symbol, action, units, priceCents, valueUnits };
+      (action === 'SELL' ? sells : buys).push(draft);
     }
-    return total;
+
+    // Step 7: net cash, exact. >= 0 thanks to D44, except a sub-cent shortfall
+    // when a sub-cent sell was dropped (D49).
+    const sellValueUnits = sumValueUnits(sells);
+    const buyValueUnits = sumValueUnits(buys);
+    const netCashValueUnits = sellValueUnits - buyValueUnits;
+    assertSafe(netCashValueUnits); // D35
+
+    // Step 9: deterministic order, sells first, then buys, by code point (D16, D39).
+    sells.sort(bySymbolCodePoint);
+    buys.sort(bySymbolCodePoint);
+
+    // Step 10: output conversion, the only rounding step (D13, D40).
+    const toTrade = (draft: DraftTrade): Trade => ({
+      symbol: draft.symbol,
+      action: draft.action,
+      shares: fromShareUnits(draft.units, precision),
+      priceCents: draft.priceCents, // snapshot of the price used (D28)
+      amountCents: valueUnitsToCents(draft.valueUnits, precision),
+    });
+
+    return {
+      trades: [...sells, ...buys].map(toTrade),
+      totalValueCents: valueUnitsToCents(totalValueUnits, precision),
+      netCashCents: valueUnitsToCents(netCashValueUnits, precision),
+    };
   }
+
+  /**
+   * Values every stock that appears in the holdings or in the allocation,
+   * reading each price exactly once, so the whole computation uses one
+   * consistent set of prices. Every intermediate integer is checked against
+   * the safe range at computation time (D27, D35).
+   */
+  #snapshot(): { positions: Position[]; totalValueUnits: number } {
+    const bySymbol = new Map<string, Position>();
+    let totalValueUnits = 0;
+
+    for (const { stock, shares } of this.holdings) {
+      const priceCents = stock.currentPrice();
+      const heldUnits = toShareUnits(shares, this.#sharePrecision); // D24; checked inside
+      const currentValueUnits = heldUnits * priceCents;
+      assertSafe(currentValueUnits);
+      totalValueUnits += currentValueUnits;
+      assertSafe(totalValueUnits);
+      // Weight 0 until the allocation says otherwise: held but not allocated means sell all (D4).
+      bySymbol.set(stock.symbol, {
+        symbol: stock.symbol,
+        priceCents,
+        heldUnits,
+        currentValueUnits,
+        weight: 0,
+      });
+    }
+
+    for (const { stock, weight } of this.allocation) {
+      const held = bySymbol.get(stock.symbol);
+      if (held !== undefined) {
+        held.weight = weight; // same Stock instance guaranteed by D26
+      } else {
+        // Allocated but not held: current value 0, so it is bought (D4).
+        bySymbol.set(stock.symbol, {
+          symbol: stock.symbol,
+          priceCents: stock.currentPrice(),
+          heldUnits: 0,
+          currentValueUnits: 0,
+          weight,
+        });
+      }
+    }
+
+    return { positions: [...bySymbol.values()], totalValueUnits };
+  }
+}
+
+/** Working state for one stock during a rebalance. Internal. */
+interface Position {
+  readonly symbol: string;
+  readonly priceCents: Cents;
+  readonly heldUnits: number;
+  readonly currentValueUnits: number;
+  weight: number;
+}
+
+/** A trade in exact internal units, before the output conversion. Internal. */
+interface DraftTrade {
+  readonly symbol: string;
+  readonly action: TradeAction;
+  readonly units: number;
+  readonly priceCents: Cents;
+  readonly valueUnits: number;
+}
+
+function sumValueUnits(drafts: readonly DraftTrade[]): number {
+  let sum = 0;
+  for (const { valueUnits } of drafts) {
+    sum += valueUnits;
+    assertSafe(sum); // D35
+  }
+  return sum;
+}
+
+/** Code-point comparison, not localeCompare: same order on every machine (D39). */
+function bySymbolCodePoint(a: DraftTrade, b: DraftTrade): number {
+  if (a.symbol < b.symbol) return -1;
+  if (a.symbol > b.symbol) return 1;
+  return 0;
 }
 
 /** Shares must be finite and `>= 0` (D34, D30); symbols must be unique. */

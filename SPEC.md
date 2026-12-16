@@ -27,7 +27,7 @@ Decisions already reviewed and approved by the owner.
 | D14 | The plan does not try to fit buys into the sell proceeds (no budget capping). It is not needed, because D44 already guarantees that the sells cover the buys. | Avoids over-engineering. |
 | D15 | Enforce a hard limit: if any internal value exceeds `Number.MAX_SAFE_INTEGER`, throw an error instead of computing an inexact result. Using `bigint` internally is a future improvement. | Monetary inaccuracy is unacceptable, and `bigint` would be over-engineering for now. |
 | D16 | Trade order is deterministic: sells first, then buys, each group sorted by symbol. | Easier to test. |
-| D17 | No largest remainder method: `target = T × weight` uses plain `number`. | Simpler and easier to explain; the floating-point error is far below a cent and the tolerance covers it. |
+| D17 | No largest remainder method. **Revised during implementation (D55):** `target = Math.round(T × weight)`, rounded to the nearest **value unit**. This is the only approximation in the algorithm; its error is at most 0.5 value units (5×10⁻⁷ cents at p = 6). | Simple to explain. Leaving the target as a raw float broke exactness after the subtraction (see D55). |
 | D18 | No `tsx`: Node ≥ 24 runs TypeScript natively (type stripping). The demo runs with `node examples/demo.ts`. Code must use erasable syntax only (no `enum`, no parameter properties, `.ts` extensions in imports), enforced by `erasableSyntaxOnly`. | One dependency less. |
 | D19 | No `vitest.config.ts`: Vitest defaults already discover `tests/**/*.test.ts`. | A config file that configures nothing adds noise. |
 | D20 | No build step: `tsconfig.json` uses `noEmit` and is used only for type checking. | The package is not published. |
@@ -45,7 +45,7 @@ Decisions already reviewed and approved by the owner.
 | D33 | `sharePrecision` must be a non-negative integer, with no arbitrary upper bound. | The safe-range check (D15/D27) already guards against overflow. |
 | D34 | Every price, share quantity and weight must be finite (`Number.isFinite`). | `NaN < 0` is `false`, so a `NaN` would pass range checks unnoticed. |
 | D35 | `assertSafe` checks **every** intermediate integer, not only the total. | Floating-point approximations mean that a safe `T` does not guarantee that the derived values are safe; the checks are not redundant. |
-| D36 | Divisions that produce share units go through the same noise cleanup as D24 before rounding: `floorClean` for buys, `ceilClean` for sells. | A mathematically exact `3` can come out as `2.9999999999` or `3.0000000000004`. |
+| D36 | **Revised during implementation (D55):** the divisions that produce share units for buys and sells are **exact integer divisions** (`floorDiv` for buys, `ceilDiv` for sells) of exact integer operands. Noise cleanup (`floorClean`) is used only for converting input shares (D24). | Noise cleanup cannot repair the error amplified by a subtraction; exact integers do not need repairing. |
 | D37 | Sell units are capped at the held units: `min(units, heldUnits)`. | An explicit guarantee of D2, even if the noise cleanup rounds up at the edge. |
 | D38 | The 1-cent minimum trade is expressed in internal units: a trade is dropped if `value < S` value units. | Removes ambiguity. |
 | D39 | Symbols are sorted by code-point comparison (`<`), not `localeCompare`. | The result is the same on any machine. |
@@ -53,7 +53,7 @@ Decisions already reviewed and approved by the owner.
 | D41 | `assertCents` is renamed `assertPositiveCents`; its only use is validating prices. | Clearer name. |
 | D42 | Tests match only a stable, meaningful fragment of an error message (substring or regex), never the full text. | Rewording a message must not break the tests. |
 | D43 | Validation errors are standard `Error`s with descriptive messages. A custom error class is a future improvement. | Simplicity. |
-| D44 | Sell units are rounded **up** with `ceilClean`, which is **symmetric** to `floorClean`: noise cleanup first, then `Math.ceil`. Buy units are rounded down. Sells are still capped at the held units (D37). | Guarantees that sell proceeds cover the buys at any precision. Symmetric cleanup prevents `3.0000000000004` from becoming `4`. As a consequence, a sold stock may end up slightly below its target (by less than one share unit). |
+| D44 | Sell units are rounded **up** and buy units **down**, symmetrically: `ceilDiv` / `floorDiv` (D36, D55). Sells are still capped at the held units (D37). | Guarantees that sell proceeds cover the buys at any precision. As a consequence, a sold stock may end up slightly below its target (by less than one share unit). |
 | D45 | Test expectations are hand-computed, never recomputed with the algorithm's own formula. | A test that repeats the algorithm cannot catch the algorithm's bugs. |
 | D46 | Invariants are checked over a fixed, hand-picked scenario table (`it.each`). Property-based testing is a future improvement. | No extra dependency. |
 | D47 | No coverage target or coverage tooling for now; future improvement. | Scope. |
@@ -64,6 +64,8 @@ Decisions already reviewed and approved by the owner.
 | D52 | Definition of done: typecheck and tests pass, comments cite the decisions (`Dxx`), no deviations from the spec. The owner reviews the diff on GitHub. | Traceability between code and spec. |
 | D53 | A CI workflow on GitHub Actions runs typecheck and tests on PRs and on `main`. | Reviewers can see that the tests pass without cloning. |
 | D54 | The LLM conversation is exported to `docs/llm-conversations/` and linked from the README, after owner review. | Required by the exercise. |
+| D55 | **Finding during implementation.** With a raw float target, the noise cleanup was not enough: in business case 4 (70/30), `T × 0.7 = 489999999999.99994`. After subtracting the current value (`10000000000.00006`) and dividing by the price, the result was `200000.0000000012` units. That error survives a 15-significant-digit cleanup, and `ceil` sold `200001` units instead of `200000`. Fix: round the target to an integer value unit (D17), so the difference is an exact integer, and divide with `floorDiv` / `ceilDiv` (D36). See section 3, "Why exact integer division". | A subtraction amplifies the relative error of a float (catastrophic cancellation). The hand-computed test caught it, as intended (D45). |
+| D56 | `ceilClean` is removed: after D55 nothing uses it (sells use `ceilDiv`). | No dead code. |
 | D22 | No linter or formatter for now; future improvement. | Not in scope; avoids extra tooling. |
 
 ---
@@ -192,7 +194,7 @@ Let `p = sharePrecision` and `S = 10^p`.
 
 - **Share units:** `shareUnits = toShareUnits(shares, p)`. This is an exact integer: floating-point noise is removed and extra decimals are truncated (D24).
 - **Value units:** `valueUnits = shareUnits × priceCents`. This is an exact integer, where 1 value unit = `1/S` cents, so **1 cent = `S` value units**.
-- Holdings are valued in these integers. Targets use plain `number` (D17). Rounding to whole cents happens only in the output step.
+- Holdings are valued in these integers. Targets are rounded to the nearest value unit, which is the only approximation (D17). Every later step is exact integer arithmetic. Rounding to whole cents happens only in the output step.
 
 ### `new Stock(symbol, priceCents)`
 1. `symbol` must be a non-empty string.
@@ -229,16 +231,16 @@ Throws if any of these fails:
 ### `Portfolio.rebalance(): RebalancePlan`
 
 1. **Total value** `T = Σ valueUnits_i` (exact), as in `totalValue()`.
-2. **Target values** in value units: `target_i = T × weight_i`, computed with plain `number` (D17).
+2. **Target values** in value units: `target_i = Math.round(T × weight_i)` (D17, D55). This is the only approximation, with an error of at most 0.5 value units.
    - A stock held but not allocated has `target = 0`.
    - A stock allocated but not held has `current = 0`.
 3. **Current value:** `current_i = valueUnits_i` (exact).
 4. **Sells** (where `current_i > target_i`):
    - If `target_i = 0`, sell **all** held share units.
-   - Otherwise, `units = ceilClean((current_i − target_i) / price_i)`, rounded **up** (D44), and capped with `units = min(units, heldUnits)` to guarantee D2 explicitly (D37).
+   - Otherwise, `units = ceilDiv(current_i − target_i, price_i)`: an exact integer division rounded **up** (D36, D44). It is capped with `units = min(units, heldUnits)` to guarantee D2 explicitly (D37).
    - `value = units × price_i` (exact integer).
 5. **Buys** (where `target_i > current_i`):
-   - `units = floorClean((target_i − current_i) / price_i)` (D36).
+   - `units = floorDiv(target_i − current_i, price_i)`: an exact integer division rounded down (D36).
    - `value = units × price_i` (exact integer).
    - There is no budget capping (D14): because sells round up and buys round down, the sells always cover the buys.
 6. **Minimum trade (D10, D38):** trades with `units = 0` or with `value < S` (less than 1 cent) are dropped. A position worth less than 1 cent that falls outside the allocation is therefore left as is; this deviation is negligible.
@@ -253,8 +255,29 @@ Throws if any of these fails:
 
 ### Helpers (`money.ts`, internal)
 - `cleanNoise(x)`: rounds `x` to 15 significant digits, the real precision of a `number`, to remove floating-point noise such as `299999.99999999994 → 300000`.
-- `floorClean(x)`: `Math.floor(cleanNoise(x))`. Used for holdings (D24) and buys (D36).
-- `ceilClean(x)`: `Math.ceil(cleanNoise(x))`, symmetric to `floorClean`. Used for sells (D44).
+- `floorClean(x)`: `Math.floor(cleanNoise(x))`. Used only to convert input shares (D24).
+- `floorDiv(a, b)` / `ceilDiv(a, b)`: exact integer division rounded down / up. Both operands must be safe integers and `b > 0`; otherwise they throw (D55).
+
+### Why exact integer division (D55)
+
+The first implementation kept the target as a raw float and cleaned the noise after dividing. Business case 4 showed that this is not enough:
+
+```
+T × 0.7                   = 489999999999.99994          (float, tiny relative error)
+current − target          = 10000000000.00006           (same absolute error, much larger relative error)
+÷ price (50,000)          = 200000.0000000012 units     (survives a 15-significant-digit cleanup)
+ceil                      = 200001 units                (one unit too many)
+```
+
+A subtraction keeps the absolute error but shrinks the number, so the relative error grows. No fixed-digit cleanup can undo that reliably.
+
+The fix keeps one approximation and makes everything after it exact:
+
+1. `target = Math.round(T × weight)`: an integer, off by at most 0.5 value units (5×10⁻⁷ cents).
+2. `current − target`: the difference of two integers, which is exact.
+3. `floorDiv` / `ceilDiv` (difference, price): an exact integer division.
+
+**Why `Math.floor(a / b)` is exact for safe integers.** `a / b` is correctly rounded. For `floor` to be wrong, a true quotient just below an integer `k` (`k − 1/b`) would have to round up to `k`. That requires `1/b` to be smaller than half the spacing between doubles near `k`, i.e. `b > 2^53 / k`, so `a ≈ k·b > 2^53`. The safe-range checks (D35) forbid that. So `floorDiv` is `Math.floor(a / b)` with its preconditions asserted. `ceilDiv` is `floorDiv` plus one when the division is not exact (`q·b ≠ a`). This was also verified empirically against `BigInt` on ~9 million random safe-integer pairs.
 - `toShareUnits(shares, p)`: `floorClean(shares × 10^p)`, followed by `assertSafe`.
 - `fromShareUnits(units, p)`: `units / 10^p`, for output.
 - `valueUnitsToCents(v, p)`: converts value units to whole cents, rounding half away from zero according to the sign; `-0` is normalized to `0` (D40). This is the only rounding function.
@@ -294,10 +317,15 @@ Throws if any of these fails:
   - three weights of `1/3`.
 
 ### `money.test.ts`
-- `cleanNoise` / `floorClean` / `ceilClean` (D24, D36, D44):
+- `cleanNoise` / `floorClean` (D24):
   - `floorClean(299999.99999999994) = 300000`;
-  - `ceilClean(3.0000000000000004) = 3`;
-  - genuine fractions are still floored (`2.5 → 2`) or ceiled (`2.5 → 3`).
+  - genuine fractions are still floored (`2.5 → 2`).
+- `floorDiv` / `ceilDiv` (D36, D55):
+  - exact quotients: `floorDiv(10, 5) = ceilDiv(10, 5) = 2`;
+  - non-exact quotients: `floorDiv(11, 5) = 2`, `ceilDiv(11, 5) = 3`;
+  - business case 4's numbers: `ceilDiv(10000000000, 50000) = 200000`;
+  - boundary operands near `Number.MAX_SAFE_INTEGER` (e.g. `a = k·b ± 1`) give the exact result;
+  - throw on non-integer, unsafe or non-positive divisor operands.
 - `toShareUnits`:
   - `0.3` and `1.000001` convert exactly at `p = 6`;
   - extra decimals are truncated, never rounded up (`1.2345678 → 1234567`).
