@@ -59,6 +59,11 @@ Decisions already reviewed and approved by the owner.
 | D47 | No coverage target or coverage tooling for now; future improvement. | Scope. |
 | D48 | Instead of testing internal targets, tests apply the plan to the holdings and check that each stock ends near `T × weight`. | Tests what actually matters (a balanced portfolio) through the public API. |
 | D49 | Accepted edge case: dropping a sell worth less than 1 cent (D10) can leave the buys short by less than 1 cent, which may display as `netCashCents = -1`. This is documented, not compensated. | Sub-cent trades cannot be executed, and compensating for them would reintroduce budget capping (D14). Simple and honest. |
+| D50 | Implementation is split into four small PRs: money helpers, domain model, rebalance, demo & docs. | Small PRs are easier to review; the numeric foundation is reviewed alone. |
+| D51 | Tests first: each PR has a failing-tests commit followed by the implementation commit. | Shows that the tests come from the spec, not from the code. |
+| D52 | Definition of done: typecheck and tests pass, comments cite the decisions (`Dxx`), no deviations from the spec. The owner reviews the diff on GitHub. | Traceability between code and spec. |
+| D53 | A CI workflow on GitHub Actions runs typecheck and tests on PRs and on `main`. | Reviewers can see that the tests pass without cloning. |
+| D54 | The LLM conversation is exported to `docs/llm-conversations/` and linked from the README, after owner review. | Required by the exercise. |
 | D22 | No linter or formatter for now; future improvement. | Not in scope; avoids extra tooling. |
 
 ---
@@ -361,12 +366,33 @@ Throws if any of these fails:
 
 ## 5. Implementation
 
-**Status:** Pending (sections 1–4 approved; to be reviewed next)
+**Status:** Approved
 
-Planned branches / PRs:
-1. `feature/project-skeleton`: package.json, tsconfig, vitest, empty modules.
-2. `feature/domain-model`: `Stock`, types, validation and their tests.
-3. `feature/rebalance`: the `rebalance()` algorithm, its tests, the demo, and a README usage update.
+### Branches / PRs (D50)
+
+| # | Branch | Content |
+|---|--------|---------|
+| 0 | `feature/project-skeleton` | Done (PR #2). |
+| 1 | `feature/money-helpers` | `money.ts` + `money.test.ts`: noise cleanup, units, output rounding, safe range. This is the numeric foundation and the riskiest part, so it is reviewed alone. Also adds the CI workflow (D53). |
+| 2 | `feature/domain-model` | `types.ts`, `stock.ts`, `allocation.ts`, the `Portfolio` constructor and `totalValue()`, with their tests. Removes `--passWithNoTests`. |
+| 3 | `feature/rebalance` | `rebalance()`: the 12 business cases, the rules and the invariants. |
+| 4 | `feature/demo-and-docs` | `examples/demo.ts`, the README usage section and the LLM conversations (D54). |
+
+### Workflow per PR
+- **Tests first (D51).** Each PR has two commits:
+  1. the tests, written from the spec with hand-computed expectations (D45), which fail at this point;
+  2. the implementation that makes them pass.
+- **Definition of done (D52):**
+  - `npm run typecheck` and `npm test` pass (locally and in CI);
+  - comments and JSDoc explain the *why* and cite the decision they implement (e.g. `// D44: ...`);
+  - there are no deviations from the spec. Anything the spec does not cover is raised with the owner before coding.
+- **Review:** the owner reviews the diff on GitHub. The PR is merged only by the owner.
+
+### CI (D53)
+A GitHub Actions workflow (`.github/workflows/ci.yml`) runs `npm ci`, `npm run typecheck` and `npm test` on every pull request and on pushes to `main`.
+
+### LLM conversations (D54)
+In PR 4, the Claude Code conversation is exported to Markdown under `docs/llm-conversations/` and linked from the README. The owner reviews the export before it is published. The exact format is decided in that PR.
 
 ---
 
