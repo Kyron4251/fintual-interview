@@ -8,7 +8,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "test": "vitest run --passWithNoTests",
+    "test": "vitest run",
     "typecheck": "tsc",
     "demo": "node examples/demo.ts"
   },
