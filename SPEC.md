@@ -12,7 +12,7 @@ Decisions already reviewed and approved by the owner.
 | #   | Decision | Rationale |
 |-----|----------|-----------|
 | D1  | `rebalance()` returns a list of trades. Each trade has both `shares` and `amountCents`. | The redundancy saves the caller extra computations/calls. |
-| D2  | Fractional shares are allowed. Share quantities are rounded **down**. The plan never sells more than is held, and it never spends more than the sells produce **except for rounding dust of less than one cent**. Settling that dust is the responsibility of whatever executes the trades (D14). | Keeps the plan simple; executing the trades is out of scope. |
+| D2  | Fractional shares are allowed. **Buys are rounded down and sells are rounded up** (D44), never above the held shares. The plan therefore never sells more than is held and **never spends more than the sells produce**, at any `sharePrecision`, except for a shortfall of less than 1 cent caused by dropping sub-cent sells (D49). Any surplus is reported in `netCashCents`. | Revised during the section 4 review: with whole shares, rounding both sides down could overspend by tens of dollars (e.g. −$40), not just sub-cent dust. |
 | D3  | The rebalance is self-financed: total value is constant, with no deposits or withdrawals. | The sells fund the buys. |
 | D4  | Held stocks not in the allocation are sold entirely. Allocated stocks not held are bought. | The allocation therefore references `Stock` objects (which carry a price), not just symbols. |
 | D5  | Allocation weights are fractions (`0.4`, `0.6`). | — |
@@ -24,7 +24,7 @@ Decisions already reviewed and approved by the owner.
 | D11 | `sharePrecision` is a parameter with default `6` decimals. | The value is arbitrary but easy to change. |
 | D12 | The portfolio holds no cash. The leftover from rounding is only reported in the result. | Holding cash is not requested by the exercise. |
 | D13 | **Holdings are valued without rounding.** Holdings are valued exactly with integers: *share units* (`10^-sharePrecision` shares) and *value units* (`share units × price cents`, i.e. `10^-sharePrecision` cents). Target values are `T × weight` computed with plain `number`; their floating-point error is covered by a documented tolerance. Rounding to whole cents happens **only in the output**. | The simplest design that is easy to explain, with a known and bounded error. |
-| D14 | The plan does not try to fit buys into the sell proceeds (no budget capping). Settling sub-cent differences is the responsibility of whatever executes the trades. | The plan is not executing trades. Avoids over-engineering. |
+| D14 | The plan does not try to fit buys into the sell proceeds (no budget capping). It is not needed, because D44 already guarantees that the sells cover the buys. | Avoids over-engineering. |
 | D15 | Enforce a hard limit: if any internal value exceeds `Number.MAX_SAFE_INTEGER`, throw an error instead of computing an inexact result. Using `bigint` internally is a future improvement. | Monetary inaccuracy is unacceptable, and `bigint` would be over-engineering for now. |
 | D16 | Trade order is deterministic: sells first, then buys, each group sorted by symbol. | Easier to test. |
 | D17 | No largest remainder method: `target = T × weight` uses plain `number`. | Simpler and easier to explain; the floating-point error is far below a cent and the tolerance covers it. |
@@ -45,7 +45,7 @@ Decisions already reviewed and approved by the owner.
 | D33 | `sharePrecision` must be a non-negative integer, with no arbitrary upper bound. | The safe-range check (D15/D27) already guards against overflow. |
 | D34 | Every price, share quantity and weight must be finite (`Number.isFinite`). | `NaN < 0` is `false`, so a `NaN` would pass range checks unnoticed. |
 | D35 | `assertSafe` checks **every** intermediate integer, not only the total. | Floating-point approximations mean that a safe `T` does not guarantee that the derived values are safe; the checks are not redundant. |
-| D36 | Divisions that produce share units (sells and buys) go through the same noise cleanup as D24 before `floor` (`floorClean`). | A mathematically exact `3` can come out as `2.9999999999`. |
+| D36 | Divisions that produce share units go through the same noise cleanup as D24 before rounding: `floorClean` for buys, `ceilClean` for sells. | A mathematically exact `3` can come out as `2.9999999999` or `3.0000000000004`. |
 | D37 | Sell units are capped at the held units: `min(units, heldUnits)`. | An explicit guarantee of D2, even if the noise cleanup rounds up at the edge. |
 | D38 | The 1-cent minimum trade is expressed in internal units: a trade is dropped if `value < S` value units. | Removes ambiguity. |
 | D39 | Symbols are sorted by code-point comparison (`<`), not `localeCompare`. | The result is the same on any machine. |
@@ -53,6 +53,12 @@ Decisions already reviewed and approved by the owner.
 | D41 | `assertCents` is renamed `assertPositiveCents`; its only use is validating prices. | Clearer name. |
 | D42 | Tests match only a stable, meaningful fragment of an error message (substring or regex), never the full text. | Rewording a message must not break the tests. |
 | D43 | Validation errors are standard `Error`s with descriptive messages. A custom error class is a future improvement. | Simplicity. |
+| D44 | Sell units are rounded **up** with `ceilClean`, which is **symmetric** to `floorClean`: noise cleanup first, then `Math.ceil`. Buy units are rounded down. Sells are still capped at the held units (D37). | Guarantees that sell proceeds cover the buys at any precision. Symmetric cleanup prevents `3.0000000000004` from becoming `4`. As a consequence, a sold stock may end up slightly below its target (by less than one share unit). |
+| D45 | Test expectations are hand-computed, never recomputed with the algorithm's own formula. | A test that repeats the algorithm cannot catch the algorithm's bugs. |
+| D46 | Invariants are checked over a fixed, hand-picked scenario table (`it.each`). Property-based testing is a future improvement. | No extra dependency. |
+| D47 | No coverage target or coverage tooling for now; future improvement. | Scope. |
+| D48 | Instead of testing internal targets, tests apply the plan to the holdings and check that each stock ends near `T × weight`. | Tests what actually matters (a balanced portfolio) through the public API. |
+| D49 | Accepted edge case: dropping a sell worth less than 1 cent (D10) can leave the buys short by less than 1 cent, which may display as `netCashCents = -1`. This is documented, not compensated. | Sub-cent trades cannot be executed, and compensating for them would reintroduce budget capping (D14). Simple and honest. |
 | D22 | No linter or formatter for now; future improvement. | Not in scope; avoids extra tooling. |
 
 ---
@@ -138,7 +144,7 @@ interface Trade {
 interface RebalancePlan {
   readonly trades: readonly Trade[];             // sells first, then buys; each group sorted by symbol (D16)
   readonly totalValueCents: Cents;      // portfolio value before rebalancing (rounded for output only)
-  readonly netCashCents: Cents;         // sell proceeds − buy cost, rounded for output; may be negative by less than 1 cent (D2)
+  readonly netCashCents: Cents;         // sell proceeds − buy cost, rounded for output; >= 0 except a sub-cent shortfall (D2, D44, D49)
 }
 
 class Portfolio {
@@ -224,15 +230,14 @@ Throws if any of these fails:
 3. **Current value:** `current_i = valueUnits_i` (exact).
 4. **Sells** (where `current_i > target_i`):
    - If `target_i = 0`, sell **all** held share units.
-   - Otherwise, `units = floorClean((current_i − target_i) / price_i)` (D36), capped with `units = min(units, heldUnits)` to guarantee D2 explicitly (D37).
+   - Otherwise, `units = ceilClean((current_i − target_i) / price_i)`, rounded **up** (D44), and capped with `units = min(units, heldUnits)` to guarantee D2 explicitly (D37).
    - `value = units × price_i` (exact integer).
 5. **Buys** (where `target_i > current_i`):
    - `units = floorClean((target_i − current_i) / price_i)` (D36).
    - `value = units × price_i` (exact integer).
-   - There is no budget capping (D14).
+   - There is no budget capping (D14): because sells round up and buys round down, the sells always cover the buys.
 6. **Minimum trade (D10, D38):** trades with `units = 0` or with `value < S` (less than 1 cent) are dropped. A position worth less than 1 cent that falls outside the allocation is therefore left as is; this deviation is negligible.
-7. **Net cash:** `netCash = Σ sell value − Σ buy value`. It may be negative by less than one cent (rounding dust, D2).
-   - Bound: each sell loses less than `price × 10^-p` cents to flooring, so the dust stays under 1 cent as long as the summed prices of the sold stocks are below $10,000 (at p=6).
+7. **Net cash:** `netCash = Σ sell value − Σ buy value`. It is `>= 0` (D2, D44), except for a shortfall of less than 1 cent when a sub-cent sell was dropped (D49). With whole shares (`p = 0`) the surplus can be up to roughly one share price per trade, and it is reported, not hidden.
 8. **Safe range (D35):** `assertSafe` checks every intermediate value: share units, value units, `T`, each target, each difference, each `units`, each `units × price`, and the sums. The checks are not redundant, because the floating-point approximations in the targets and divisions mean that a safe `T` does not guarantee that the derived values are safe.
 9. **Order (D16, D39):** sells first, then buys. Each group is sorted by symbol using code-point comparison (`<`), not `localeCompare`, so the result does not depend on the machine's locale.
 10. **Output conversion**, the only rounding step:
@@ -243,7 +248,8 @@ Throws if any of these fails:
 
 ### Helpers (`money.ts`, internal)
 - `cleanNoise(x)`: rounds `x` to 15 significant digits, the real precision of a `number`, to remove floating-point noise such as `299999.99999999994 → 300000`.
-- `floorClean(x)`: `Math.floor(cleanNoise(x))`. Used for every conversion that truncates (D24, D36).
+- `floorClean(x)`: `Math.floor(cleanNoise(x))`. Used for holdings (D24) and buys (D36).
+- `ceilClean(x)`: `Math.ceil(cleanNoise(x))`, symmetric to `floorClean`. Used for sells (D44).
 - `toShareUnits(shares, p)`: `floorClean(shares × 10^p)`, followed by `assertSafe`.
 - `fromShareUnits(units, p)`: `units / 10^p`, for output.
 - `valueUnitsToCents(v, p)`: converts value units to whole cents, rounding half away from zero according to the sign; `-0` is normalized to `0` (D40). This is the only rounding function.
@@ -254,51 +260,108 @@ Throws if any of these fails:
 
 ## 4. Tests
 
-**Status:** Proposed
+**Status:** Approved
 
-**Stock**
-- Returns the current price.
-- `updatePrice` changes the value that `currentPrice` returns.
-- Rejects a non-integer, zero or negative price, and an empty symbol.
+### Conventions
+- **Hand-computed expectations (D45).** Expected values are concrete numbers worked out by hand and written into the test. A test never recomputes them with the algorithm's own formula.
+- **Fixed scenario table for invariants (D46).** Invariants are checked over a hand-picked table of scenarios using `it.each`. Property-based testing (e.g. `fast-check`) is a future improvement.
+- **Error messages** are matched by a stable fragment, never the full text (D42).
+- **One test file per module**, following section 1.
+- **No coverage target** or coverage tooling for now; this is a future improvement (D47).
 
-**Allocation validation**
-- Rejects:
+### `stock.test.ts`
+- `currentPrice()` returns the price.
+- `updatePrice()` changes the value that `currentPrice()` returns.
+- The constructor rejects:
+  - an empty symbol;
+  - a price that is non-integer, `0`, negative, `NaN` or `Infinity` (D34, D41).
+- `updatePrice()` applies the same validation.
+
+### `allocation.test.ts`
+- `validateAllocation` rejects:
   - an empty allocation;
-  - a negative weight or a weight > 1;
+  - a negative weight, a weight `> 1` or a `NaN` weight (D34);
   - duplicate symbols;
   - weights whose sum ≠ 1.
-- Accepts a sum of `1 ± 1e-10`.
+- `validateAllocation` accepts:
+  - a sum of `1 ± 1e-10` (D29);
+  - a weight of `0` (D30);
+  - three weights of `1/3`.
 
-**Money helpers**
-- `toShareUnits` is exact for floating-point edge cases (e.g. `0.3`, `1.000001`).
-- `toShareUnits` truncates decimals beyond the precision (never rounds up).
-- `valueUnitsToCents` rounds half away from zero.
+### `money.test.ts`
+- `cleanNoise` / `floorClean` / `ceilClean` (D24, D36, D44):
+  - `floorClean(299999.99999999994) = 300000`;
+  - `ceilClean(3.0000000000000004) = 3`;
+  - genuine fractions are still floored (`2.5 → 2`) or ceiled (`2.5 → 3`).
+- `toShareUnits`:
+  - `0.3` and `1.000001` convert exactly at `p = 6`;
+  - extra decimals are truncated, never rounded up (`1.2345678 → 1234567`).
+- `fromShareUnits` converts units back to shares (`300000 → 0.3` at `p = 6`).
+- `valueUnitsToCents` (D40):
+  - rounds half away from zero: `0.5 → 1`, `-0.5 → -1`;
+  - `-0.3` cents gives `0`, not `-0`.
 - `assertSafe` throws above `Number.MAX_SAFE_INTEGER`.
+- `assertPositiveCents` rejects non-integer, zero, negative and non-finite values.
 
-**Portfolio / rebalance**
-- An already balanced portfolio produces no trades.
-- The exercise example: 40% META / 60% AAPL starting from an unbalanced position produces the expected sells and buys.
-- A held stock that is not in the allocation is sold entirely.
-- An allocated stock that is not held is bought.
-- A stock with weight `0` is sold entirely.
-- Target values sum to the total within the documented tolerance.
-- **Invariants**, checked over several scenarios:
-  - never sell more shares than held;
-  - buys never exceed sells by 1 cent or more: `Σ buy value − Σ sell value < 1 cent`, compared with tolerance (D2);
-  - every `amountCents` is an integer;
-  - shares have at most `sharePrecision` decimals.
-- `sharePrecision = 0` produces whole shares only.
-- An empty portfolio (no holdings) produces no trades.
-- No trade has `0` shares or a value below 1 cent.
-- A drift worth less than 1 cent produces no trade.
-- A portfolio above the safe limit throws (D15).
-- `rebalance()` does not mutate the portfolio.
+### `portfolio.rebalance.test.ts`
+
+**Construction and valuation**
+- The constructor rejects:
+  - negative or `NaN` shares;
+  - duplicate holding symbols;
+  - the same symbol backed by two different `Stock` instances (D26);
+  - a `sharePrecision` that is negative or non-integer (D33).
+- The constructor accepts `shares = 0` and an empty holdings list (D30).
+- Mutating the original arrays after construction does not affect the portfolio (D23).
+- `totalValue()` returns a known hand-computed value.
+- A holding with more decimals than `sharePrecision` is truncated (D24).
+
+**Business cases**
+1. **Exercise example (40/60).**
+   - Setup: META $500 and AAPL $200; holdings of 10 META + 10 AAPL, for a total of $7,000.
+   - Expected: sell 4.4 META ($2,200), buy 11 AAPL ($2,200), `netCash = 0`.
+2. **Already balanced.** No trades are produced.
+3. **The market moved.** Same holdings, but one stock rose 50%. The plan sells part of the winner and buys the loser.
+4. **The user changes strategy.** The same holdings go from 40/60 to 70/30.
+5. **Exiting a position.** A stock is removed from the allocation: it is sold entirely and the proceeds go to the others according to their weights.
+6. **Adding a new stock.** A stock that is not held is bought, financed by selling part of the others.
+7. **Full rotation.** None of the held stocks is in the allocation: sell everything, buy everything new.
+8. **Concentration.** A 100% single-stock allocation.
+9. **Diversified portfolio.**
+   - Five stocks weighted 35/25/20/15/5 end up at their weights.
+   - Also a three-way `1/3` split.
+10. **Small portfolio, expensive stock.** $100 invested and an allocation that includes a $3,000 stock: a fractional buy of `0.0333…` shares.
+11. **Very expensive stock** (e.g. ~$700,000 per share): the plan still never spends more than it raises.
+12. **Broker without fractional shares** (`sharePrecision = 0`).
+    - Setup: A $80 × 10 shares, B $10 × 0 shares, allocation 45/55.
+    - Expected: sell **6** A ($480; 5.5 shares rounded up), buy **44** B ($440), `netCash = +$40`.
+    - The leftover cash is visible in the plan.
+
+**Rules**
+- **Ordering:** sells come before buys, and each group is sorted by code-point comparison, including a case where `'B' < 'a'` (D16, D39).
+- **Price snapshot:** each trade carries the `priceCents` used (D28).
+- **Price updates:** an `updatePrice()` is reflected in the next `rebalance()` (D23).
+- **Safe range:** an `updatePrice()` that pushes the portfolio over the safe limit makes `totalValue()` and `rebalance()` throw (D27, D35).
+- **Minimum trade:** a drift worth less than 1 cent produces no trade, and no trade has `0` shares (D10, D38).
+- **Dropped sub-cent sell (D49):** a hand-built case where a sub-cent sell is dropped yields a shortfall of less than 1 cent.
+- **Empty portfolio:** a portfolio with no holdings produces no trades.
+- **Purity:** `rebalance()` does not mutate the portfolio (D9).
+
+**Invariants** (checked with `it.each` over the business cases above; D46)
+- Never sell more shares than held.
+- **Never spend more than raised (D2, D49):** the exact `netCash` is `> −1 cent` (i.e. `> −S` value units, checked from the trades' `shares × priceCents`), and it is `>= 0` whenever no sub-cent sell was dropped.
+- **Balanced result (D48):** after applying the plan to the holdings, each stock's value is within its target `T × weight`.
+  - Tolerance: one share unit's price (rounding of that stock's trade) plus 1 cent (the minimum trade).
+  - With `sharePrecision = 0`, the tolerance is one whole share's price.
+- Every `amountCents` is an integer and `>= 1`.
+- Shares respect the precision, checked exactly as `Math.round(shares × S) / S === shares`, without counting decimals.
+- `netCashCents` is never `-0`.
 
 ---
 
 ## 5. Implementation
 
-**Status:** Pending (after sections 2–4 are reviewed and approved)
+**Status:** Pending (sections 1–4 approved; to be reviewed next)
 
 Planned branches / PRs:
 1. `feature/project-skeleton`: package.json, tsconfig, vitest, empty modules.
