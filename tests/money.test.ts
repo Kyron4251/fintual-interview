@@ -8,7 +8,6 @@ import { describe, expect, it } from 'vitest';
 import {
   assertPositiveCents,
   assertSafe,
-  ceilClean,
   ceilDiv,
   cleanNoise,
   floorClean,
@@ -18,7 +17,7 @@ import {
   valueUnitsToCents,
 } from '../src/money.ts';
 
-describe('cleanNoise / floorClean / ceilClean (D24)', () => {
+describe('cleanNoise / floorClean (D24)', () => {
   it('cleanNoise removes floating-point noise beyond 15 significant digits', () => {
     // 0.3 * 1e6 is 299999.99999999994 in binary floating point.
     expect(cleanNoise(0.3 * 1e6)).toBe(300000);
@@ -31,14 +30,8 @@ describe('cleanNoise / floorClean / ceilClean (D24)', () => {
     expect(floorClean(299999.99999999994)).toBe(300000);
   });
 
-  it('ceilClean does not add a whole unit because of noise (symmetric to floorClean)', () => {
-    // A plain Math.ceil would give 4 here.
-    expect(ceilClean(3.0000000000000004)).toBe(3);
-  });
-
-  it('genuine fractions are still floored or ceiled', () => {
+  it('genuine fractions are still floored', () => {
     expect(floorClean(2.5)).toBe(2);
-    expect(ceilClean(2.5)).toBe(3);
   });
 });
 

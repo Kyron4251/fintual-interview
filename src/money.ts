@@ -43,15 +43,6 @@ export function floorClean(x: number): number {
 }
 
 /**
- * Noise-safe ceil, symmetric to `floorClean`: the same noise cleanup comes
- * first, so `3.0000000000000004` stays `3` instead of becoming `4`.
- * Not used by `rebalance()` since D55: sell quantities use `ceilDiv`.
- */
-export function ceilClean(x: number): number {
-  return Math.ceil(cleanNoise(x));
-}
-
-/**
  * Exact integer division rounded down: `floor(a / b)` for safe integers
  * `a` and `b > 0` (D36, D55). Used for buy quantities.
  *

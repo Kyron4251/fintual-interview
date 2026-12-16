@@ -65,6 +65,7 @@ Decisions already reviewed and approved by the owner.
 | D53 | A CI workflow on GitHub Actions runs typecheck and tests on PRs and on `main`. | Reviewers can see that the tests pass without cloning. |
 | D54 | The LLM conversation is exported to `docs/llm-conversations/` and linked from the README, after owner review. | Required by the exercise. |
 | D55 | **Finding during implementation.** With a raw float target, the noise cleanup was not enough: in business case 4 (70/30), `T × 0.7 = 489999999999.99994`. After subtracting the current value (`10000000000.00006`) and dividing by the price, the result was `200000.0000000012` units. That error survives a 15-significant-digit cleanup, and `ceil` sold `200001` units instead of `200000`. Fix: round the target to an integer value unit (D17), so the difference is an exact integer, and divide with `floorDiv` / `ceilDiv` (D36). See section 3, "Why exact integer division". | A subtraction amplifies the relative error of a float (catastrophic cancellation). The hand-computed test caught it, as intended (D45). |
+| D56 | `ceilClean` is removed: after D55 nothing uses it (sells use `ceilDiv`). | No dead code. |
 | D22 | No linter or formatter for now; future improvement. | Not in scope; avoids extra tooling. |
 
 ---
@@ -255,7 +256,6 @@ Throws if any of these fails:
 ### Helpers (`money.ts`, internal)
 - `cleanNoise(x)`: rounds `x` to 15 significant digits, the real precision of a `number`, to remove floating-point noise such as `299999.99999999994 → 300000`.
 - `floorClean(x)`: `Math.floor(cleanNoise(x))`. Used only to convert input shares (D24).
-- `ceilClean(x)`: `Math.ceil(cleanNoise(x))`, symmetric to `floorClean`. No longer used by `rebalance()` since D55.
 - `floorDiv(a, b)` / `ceilDiv(a, b)`: exact integer division rounded down / up. Both operands must be safe integers and `b > 0`; otherwise they throw (D55).
 
 ### Why exact integer division (D55)
@@ -317,10 +317,9 @@ The fix keeps one approximation and makes everything after it exact:
   - three weights of `1/3`.
 
 ### `money.test.ts`
-- `cleanNoise` / `floorClean` / `ceilClean` (D24):
+- `cleanNoise` / `floorClean` (D24):
   - `floorClean(299999.99999999994) = 300000`;
-  - `ceilClean(3.0000000000000004) = 3`;
-  - genuine fractions are still floored (`2.5 → 2`) or ceiled (`2.5 → 3`).
+  - genuine fractions are still floored (`2.5 → 2`).
 - `floorDiv` / `ceilDiv` (D36, D55):
   - exact quotients: `floorDiv(10, 5) = ceilDiv(10, 5) = 2`;
   - non-exact quotients: `floorDiv(11, 5) = 2`, `ceilDiv(11, 5) = 3`;
