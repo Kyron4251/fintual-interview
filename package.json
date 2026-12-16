@@ -1,0 +1,20 @@
+{
+  "name": "fintual-interview",
+  "version": "0.1.0",
+  "description": "Portfolio rebalancing module (Fintual take-home exercise).",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "test": "vitest run --passWithNoTests",
+    "typecheck": "tsc",
+    "demo": "node examples/demo.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

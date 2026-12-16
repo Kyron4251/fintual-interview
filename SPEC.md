@@ -1,6 +1,6 @@
 # SPEC — Portfolio rebalance
 
-Single spec for the project. Each section has a **Status**: `Proposed` (waiting for owner review) or `Approved`.
+Single spec for the project. Each section has a **Status**: `Proposed` (waiting for owner review) or `Approved`. Sections are reviewed one by one; a section is `Approved` only after an explicit owner review of that section.
 Nothing is implemented until its section is `Approved` (see [CLAUDE.md](CLAUDE.md)).
 
 ---
@@ -28,6 +28,11 @@ Decisions already reviewed and approved by the owner.
 | D15 | Enforce a hard limit: if any internal value exceeds `Number.MAX_SAFE_INTEGER`, throw an error instead of computing an inexact result. Using `bigint` internally is a future improvement. | Monetary inaccuracy is unacceptable, and `bigint` would be over-engineering for now. |
 | D16 | Trade order is deterministic: sells first, then buys, each group sorted by symbol. | Easier to test. |
 | D17 | No largest remainder method: `target = T × weight` uses plain `number`. | Simpler and easier to explain; the floating-point error is far below a cent and the tolerance covers it. |
+| D18 | No `tsx`: Node ≥ 24 runs TypeScript natively (type stripping). The demo runs with `node examples/demo.ts`. Code must use erasable syntax only (no `enum`, no parameter properties, `.ts` extensions in imports), enforced by `erasableSyntaxOnly`. | One dependency less. |
+| D19 | No `vitest.config.ts`: Vitest defaults already discover `tests/**/*.test.ts`. | A config file that configures nothing adds noise. |
+| D20 | No build step: `tsconfig.json` uses `noEmit` and is used only for type checking. | The package is not published. |
+| D21 | `TradeAction` is defined as an `as const` object plus a derived string-union type (`TradeAction.Buy` / `TradeAction.Sell`). | Readability, while keeping erasable syntax (no `enum`). |
+| D22 | No linter or formatter for now; future improvement. | Not in scope; avoids extra tooling. |
 
 ---
 
@@ -52,21 +57,25 @@ fintual-interview/
 ├── examples/
 │   └── demo.ts         # Runnable example (40% META / 60% AAPL)
 ├── package.json        # scripts: test, typecheck, demo
-├── tsconfig.json       # strict: true
-├── vitest.config.ts
+├── tsconfig.json       # strict, noEmit (type checking only)
+├── .gitignore
+├── .gitattributes      # eol=lf
 ├── CLAUDE.md
 ├── README.md
 └── SPEC.md
 ```
 
-- No runtime dependencies. Dev dependencies: `typescript`, `vitest`, `tsx` (to run the demo).
-- Scripts: `npm test`, `npm run typecheck`, `npm run demo`.
+- No runtime dependencies. Dev dependencies: `typescript`, `vitest`, `@types/node`.
+- ESM (`"type": "module"`), `engines.node >= 24`, `package-lock.json` committed.
+- `tsconfig.json`: `strict`, `noUncheckedIndexedAccess`, `erasableSyntaxOnly`, `noEmit`, `module: NodeNext`, `target: ES2022`.
+- Scripts: `npm test` (`vitest run`), `npm run typecheck` (`tsc`), `npm run demo` (`node examples/demo.ts`).
+- In the skeleton, `src/` files contain only a header comment describing their responsibility. `npm test` uses `--passWithNoTests` until the first tests land in `feature/domain-model`.
 
 ---
 
 ## 2. Classes & types
 
-**Status:** Approved
+**Status:** Proposed
 
 ```ts
 /** Integer amount of cents. */
@@ -95,7 +104,8 @@ interface PortfolioOptions {
   sharePrecision?: number;   // default 6
 }
 
-type TradeAction = 'BUY' | 'SELL';
+const TradeAction = { Buy: 'BUY', Sell: 'SELL' } as const;   // D21
+type TradeAction = (typeof TradeAction)[keyof typeof TradeAction];   // 'BUY' | 'SELL'
 
 interface Trade {
   symbol: string;
@@ -138,7 +148,7 @@ class Portfolio {
 
 ## 3. Methods
 
-**Status:** Approved
+**Status:** Proposed
 
 ### `Stock.currentPrice(): Cents`
 Returns the stored last price.
@@ -185,7 +195,7 @@ Returns `Σ valueUnits_i`, computed exactly and converted to cents only for outp
 
 ## 4. Tests
 
-**Status:** Approved
+**Status:** Proposed
 
 **Stock**
 - Returns the current price.
@@ -229,7 +239,7 @@ Returns `Σ valueUnits_i`, computed exactly and converted to cents only for outp
 
 ## 5. Implementation
 
-**Status:** Pending (sections 1–4 approved; implementation starts on its own branches)
+**Status:** Pending (after sections 2–4 are reviewed and approved)
 
 Planned branches / PRs:
 1. `feature/project-skeleton`: package.json, tsconfig, vitest, empty modules.
