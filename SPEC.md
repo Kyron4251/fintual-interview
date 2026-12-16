@@ -43,6 +43,16 @@ Decisions already reviewed and approved by the owner.
 | D31 | `allocation.ts` exposes the `AllocationEntry` type and a `validateAllocation(entries)` function; there is no `Allocation` class. | A class would add no behavior. |
 | D32 | Public API (`index.ts`): `Stock`, `Portfolio` and the types. `money.ts` helpers stay internal. | Small public surface. |
 | D33 | `sharePrecision` must be a non-negative integer, with no arbitrary upper bound. | The safe-range check (D15/D27) already guards against overflow. |
+| D34 | Every price, share quantity and weight must be finite (`Number.isFinite`). | `NaN < 0` is `false`, so a `NaN` would pass range checks unnoticed. |
+| D35 | `assertSafe` checks **every** intermediate integer, not only the total. | Floating-point approximations mean that a safe `T` does not guarantee that the derived values are safe; the checks are not redundant. |
+| D36 | Divisions that produce share units (sells and buys) go through the same noise cleanup as D24 before `floor` (`floorClean`). | A mathematically exact `3` can come out as `2.9999999999`. |
+| D37 | Sell units are capped at the held units: `min(units, heldUnits)`. | An explicit guarantee of D2, even if the noise cleanup rounds up at the edge. |
+| D38 | The 1-cent minimum trade is expressed in internal units: a trade is dropped if `value < S` value units. | Removes ambiguity. |
+| D39 | Symbols are sorted by code-point comparison (`<`), not `localeCompare`. | The result is the same on any machine. |
+| D40 | Output rounding is half away from zero according to the sign, and `-0` is normalized to `0`. | `Math.round(-0.5)` returns `-0`, which does not round away from zero. |
+| D41 | `assertCents` is renamed `assertPositiveCents`; its only use is validating prices. | Clearer name. |
+| D42 | Tests match only a stable, meaningful fragment of an error message (substring or regex), never the full text. | Rewording a message must not break the tests. |
+| D43 | Validation errors are standard `Error`s with descriptive messages. A custom error class is a future improvement. | Simplicity. |
 | D22 | No linter or formatter for now; future improvement. | Not in scope; avoids extra tooling. |
 
 ---
@@ -161,48 +171,84 @@ class Portfolio {
 
 ## 3. Methods
 
-**Status:** Proposed
+**Status:** Approved
 
-### `Stock.currentPrice(): Cents`
-Returns the stored last price.
+Errors: every validation failure throws a standard `Error` with a descriptive message (D43).
 
 ### Internal units (D13)
 
 Let `p = sharePrecision` and `S = 10^p`.
 
-- **Share units:** `shareUnits = shares × S`. An exact integer: floating-point noise is removed and extra decimals are truncated (D24).
-- **Value units:** `valueUnits = shareUnits × priceCents`. This is an exact integer, where 1 value unit = `1/S` cents.
-- All the steps below work in these integers. Nothing is rounded until the output step.
+- **Share units:** `shareUnits = toShareUnits(shares, p)`. This is an exact integer: floating-point noise is removed and extra decimals are truncated (D24).
+- **Value units:** `valueUnits = shareUnits × priceCents`. This is an exact integer, where 1 value unit = `1/S` cents, so **1 cent = `S` value units**.
+- Holdings are valued in these integers. Targets use plain `number` (D17). Rounding to whole cents happens only in the output step.
+
+### `new Stock(symbol, priceCents)`
+1. `symbol` must be a non-empty string.
+2. `priceCents` is validated with `assertPositiveCents`.
+3. Stores both values.
+
+### `Stock.updatePrice(priceCents): void`
+Validates with `assertPositiveCents`, then replaces the stored price. Because `Stock` is shared by reference (D23), every portfolio holding it sees the new price.
+
+### `Stock.currentPrice(): Cents`
+Returns the stored last price.
+
+### `validateAllocation(entries): void`
+Throws if any of these fails:
+1. The list is non-empty.
+2. Every `weight` is finite (`Number.isFinite`) and in `[0, 1]` (D34).
+3. There are no duplicate symbols.
+4. `|Σ weight − 1| <= 1e-9` (D29).
+
+### `new Portfolio(holdings, allocation, options?)`
+1. `sharePrecision = options?.sharePrecision ?? 6`. It must be a non-negative integer (D33).
+2. **Holdings:** every `shares` is finite and `>= 0` (D34), and there are no duplicate symbols.
+3. **Allocation:** `validateAllocation(allocation)`.
+4. **Identity (D26):** every symbol present in both lists must refer to the same `Stock` instance.
+5. **Defensive copies (D23):** the arrays and the entry objects are copied and frozen, but the `Stock` references are kept as they are.
+6. No value is computed here; the safe-range checks run at computation time (D27).
 
 ### `Portfolio.totalValue(): Cents`
-Returns `Σ valueUnits_i`, computed exactly and converted to cents only for output (see "Output conversion").
+1. For each holding, compute `shareUnits` and `valueUnits`.
+2. `T = Σ valueUnits`.
+3. Every intermediate value is checked with `assertSafe` (D35).
+4. Returns `valueUnitsToCents(T)`, which is rounded for output only.
 
 ### `Portfolio.rebalance(): RebalancePlan`
 
-1. **Total value** `T = Σ valueUnits_i` (exact).
-2. **Target values** in value units: `target_i = T × weight_i`, computed with plain `number` (D17). The floating-point error is orders of magnitude below one value unit, and therefore far below one cent.
-3. **Current value** `current_i = valueUnits_i` (exact). A stock held but not allocated has `target = 0`; a stock allocated but not held has `current = 0`.
+1. **Total value** `T = Σ valueUnits_i` (exact), as in `totalValue()`.
+2. **Target values** in value units: `target_i = T × weight_i`, computed with plain `number` (D17).
+   - A stock held but not allocated has `target = 0`.
+   - A stock allocated but not held has `current = 0`.
+3. **Current value:** `current_i = valueUnits_i` (exact).
 4. **Sells** (where `current_i > target_i`):
    - If `target_i = 0`, sell **all** held share units.
-   - Otherwise, `units = floor((current_i − target_i) / price_i)`. This is the floor of a `number` division, so the result never exceeds what is held.
-   - `value = units × price_i` (exact).
+   - Otherwise, `units = floorClean((current_i − target_i) / price_i)` (D36), capped with `units = min(units, heldUnits)` to guarantee D2 explicitly (D37).
+   - `value = units × price_i` (exact integer).
 5. **Buys** (where `target_i > current_i`):
-   - `units = floor((target_i − current_i) / price_i)`.
-   - `value = units × price_i` (exact).
+   - `units = floorClean((target_i − current_i) / price_i)` (D36).
+   - `value = units × price_i` (exact integer).
    - There is no budget capping (D14).
-6. Trades with `units = 0` or with an exact value **below 1 cent** are dropped (D10). As a result, a position worth less than 1 cent that falls outside the allocation is left as is; this deviation is negligible.
-7. `netCash = Σ sell value − Σ buy value`. It may be negative by less than one cent (rounding dust, D2). Bound: each sell loses less than `price × 10^-p` cents to flooring, so the dust stays under 1 cent as long as the summed prices of the sold stocks are below $10,000 (at p=6). The test checks this bound.
-8. **Output conversion**, the only rounding step:
-   - `shares = units / S`.
-   - `amountCents`, `totalValueCents` and `netCashCents` are rounded to the nearest cent, half away from zero.
-   - Because each figure is rounded independently, displayed amounts may not add up to the displayed total by ±1 cent. The underlying values are exact.
+6. **Minimum trade (D10, D38):** trades with `units = 0` or with `value < S` (less than 1 cent) are dropped. A position worth less than 1 cent that falls outside the allocation is therefore left as is; this deviation is negligible.
+7. **Net cash:** `netCash = Σ sell value − Σ buy value`. It may be negative by less than one cent (rounding dust, D2).
+   - Bound: each sell loses less than `price × 10^-p` cents to flooring, so the dust stays under 1 cent as long as the summed prices of the sold stocks are below $10,000 (at p=6).
+8. **Safe range (D35):** `assertSafe` checks every intermediate value: share units, value units, `T`, each target, each difference, each `units`, each `units × price`, and the sums. The checks are not redundant, because the floating-point approximations in the targets and divisions mean that a safe `T` does not guarantee that the derived values are safe.
+9. **Order (D16, D39):** sells first, then buys. Each group is sorted by symbol using code-point comparison (`<`), not `localeCompare`, so the result does not depend on the machine's locale.
+10. **Output conversion**, the only rounding step:
+    - `shares = fromShareUnits(units, p)`.
+    - `priceCents` is the price used (D28).
+    - `amountCents`, `totalValueCents` and `netCashCents` are computed with `valueUnitsToCents`.
+    - Because each figure is rounded independently, displayed amounts may not add up to the displayed total by ±1 cent. The underlying values are exact.
 
-### Helpers (`money.ts`)
-- `toShareUnits(shares, precision)`: converts shares to share units, removing floating-point noise and truncating extra decimals (D24).
-- `fromShareUnits(units, precision)`: converts share units back to shares, for output.
-- `valueUnitsToCents(units, precision)`: converts value units to whole cents. This is the only rounding function.
-- `assertSafe(n)`: throws if `n > Number.MAX_SAFE_INTEGER` (D15).
-- `assertCents(value)`: asserts that the value is an integer number of cents.
+### Helpers (`money.ts`, internal)
+- `cleanNoise(x)`: rounds `x` to 15 significant digits, the real precision of a `number`, to remove floating-point noise such as `299999.99999999994 → 300000`.
+- `floorClean(x)`: `Math.floor(cleanNoise(x))`. Used for every conversion that truncates (D24, D36).
+- `toShareUnits(shares, p)`: `floorClean(shares × 10^p)`, followed by `assertSafe`.
+- `fromShareUnits(units, p)`: `units / 10^p`, for output.
+- `valueUnitsToCents(v, p)`: converts value units to whole cents, rounding half away from zero according to the sign; `-0` is normalized to `0` (D40). This is the only rounding function.
+- `assertSafe(n)`: throws if `|n| > Number.MAX_SAFE_INTEGER` (D15, D35).
+- `assertPositiveCents(value)`: throws unless `value` is a finite integer `> 0` (D41).
 
 ---
 

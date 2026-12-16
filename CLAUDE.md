@@ -47,3 +47,4 @@ Rules for anyone (human or AI assistant) contributing to this repository.
 
 - Every behavior and edge case listed in `SPEC.md` → "Tests" has at least one Vitest test.
 - Tests must pass before opening a PR.
+- Error assertions match only a stable, meaningful fragment of the message (substring or regex), never the full text, so that rewording a message does not break tests.
