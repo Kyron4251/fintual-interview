@@ -2,8 +2,117 @@
  * Money and share-quantity helpers.
  *
  * Responsibility: the `Cents` type and the conversions between shares,
- * share units, value units and whole cents. The only place where output
- * rounding happens.
+ * share units, value units and whole cents. This is the only place where
+ * output rounding happens (D13).
  *
- * See SPEC.md, sections 2 and 3 (Helpers). Implemented in feature/domain-model.
+ * Internal units (SPEC.md section 3), with `p = sharePrecision` and `S = 10^p`:
+ * - share unit: 1/S of a share. `shares = 0.3` at p = 6 is 300,000 share units.
+ * - value unit: share units × price in cents, i.e. 1/S of a cent.
+ *   So 1 cent = S value units.
+ *
+ * Holdings are valued with these exact integers. Only the final output is
+ * rounded to whole cents.
  */
+
+/** An integer amount of cents. A plain alias, not a branded type (D25). */
+export type Cents = number;
+
+/**
+ * Significant digits kept by `cleanNoise`. A double carries ~15.95 decimal
+ * digits, so 15 is the largest count that is always reliable.
+ */
+const RELIABLE_SIGNIFICANT_DIGITS = 15;
+
+/**
+ * Removes floating-point noise by rounding to 15 significant digits.
+ *
+ * Example: `0.3 * 1e6` is `299999.99999999994` in binary floating point;
+ * `cleanNoise` turns it back into `300000`. Without this, a plain
+ * `Math.floor` would silently lose a whole unit (D24, D36).
+ */
+export function cleanNoise(x: number): number {
+  return Number(x.toPrecision(RELIABLE_SIGNIFICANT_DIGITS));
+}
+
+/**
+ * Noise-safe floor. Used to truncate holdings (D24) and buy quantities (D36):
+ * rounding down never assumes shares we do not have and never buys more
+ * than the target.
+ */
+export function floorClean(x: number): number {
+  return Math.floor(cleanNoise(x));
+}
+
+/**
+ * Noise-safe ceil, symmetric to `floorClean`: the same noise cleanup comes
+ * first, so `3.0000000000000004` stays `3` instead of becoming `4` (D44).
+ * Used for sell quantities, so that sell proceeds always cover the buys.
+ */
+export function ceilClean(x: number): number {
+  return Math.ceil(cleanNoise(x));
+}
+
+/**
+ * Throws if `n` is outside the range where `number` represents integers
+ * exactly (D15). Called on every intermediate integer, not only on totals:
+ * floating-point approximations mean that a safe total does not guarantee
+ * that the derived values are safe (D35).
+ */
+export function assertSafe(n: number): void {
+  if (Math.abs(n) > Number.MAX_SAFE_INTEGER) {
+    throw new Error(
+      `Value ${n} exceeds the safe integer range (±${Number.MAX_SAFE_INTEGER}); ` +
+        'refusing to compute an inexact monetary result.',
+    );
+  }
+}
+
+/**
+ * Converts a share quantity to share units (D24).
+ *
+ * Decimal places are not inspected. Noise is removed first, then the value
+ * is truncated, so decimals beyond `precision` are dropped and the result
+ * never exceeds the real holding.
+ */
+export function toShareUnits(shares: number, precision: number): number {
+  const units = floorClean(shares * 10 ** precision);
+  assertSafe(units);
+  return units;
+}
+
+/** Converts share units back to a share quantity, for output only. */
+export function fromShareUnits(units: number, precision: number): number {
+  return units / 10 ** precision;
+}
+
+/**
+ * Converts value units to whole cents. This is the only rounding to cents
+ * in the module, and it runs only when producing output (D13).
+ *
+ * Rounds half away from zero according to the sign, and returns `0` rather
+ * than `-0` (D40). Uses integer arithmetic only: quotient and remainder by
+ * `S = 10^precision`, so there is no floating-point division to approximate.
+ */
+export function valueUnitsToCents(valueUnits: number, precision: number): Cents {
+  const unitsPerCent = 10 ** precision;
+  const magnitude = Math.abs(valueUnits);
+  const remainder = magnitude % unitsPerCent;
+  const wholeCents = (magnitude - remainder) / unitsPerCent;
+  // Half or more of a cent rounds away from zero.
+  const roundedMagnitude = 2 * remainder >= unitsPerCent ? wholeCents + 1 : wholeCents;
+  if (roundedMagnitude === 0) {
+    return 0; // never -0 (D40)
+  }
+  return valueUnits < 0 ? -roundedMagnitude : roundedMagnitude;
+}
+
+/**
+ * Asserts that `value` is a finite integer greater than zero (D34, D41).
+ * Used to validate stock prices.
+ */
+export function assertPositiveCents(value: number): void {
+  // Number.isInteger is false for NaN and ±Infinity, so it also covers D34.
+  if (!Number.isInteger(value) || value <= 0) {
+    throw new Error(`Expected a positive integer number of cents, got ${value}.`);
+  }
+}
